@@ -1,5 +1,10 @@
 # BULKHEAD
 
+[![CI](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml/badge.svg)](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+[![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](./package.json)
+[![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20-blue.svg)](./package.json)
+
 > **Compartmentalized security, cryptographic identity, RBAC, and fail-closed containment for autonomous TypeScript AI agents.**
 
 In naval engineering, bulkheads seal a hull into watertight compartments so a breach in one section cannot sink the ship. **BULKHEAD** (`@bulkhead/agent-security`) applies the same containment principle to multi-agent TypeScript runtimes: every agent is cryptographically authenticated, restricted to an explicit capability manifest, bounded by rank-checked RBAC and multi-approver sign-offs, and automatically sealed off from the fleet if it trips violation thresholds.
