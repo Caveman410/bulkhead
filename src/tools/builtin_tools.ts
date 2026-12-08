@@ -11,7 +11,7 @@ import type { ToolDefinition, ToolContext } from './tool_registry.js';
 // ─── Secret Scrubber for Subprocesses ─────────────────────────────────────────
 
 const SENSITIVE_ENV_PATTERN =
-  /(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|AUTH|DATABASE_URL|CONNECTION_STRING)/i;
+  /(SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|AUTH|DATABASE_URL|CONNECTION_STRING|WEBHOOK_URL)/i;
 
 /**
  * Return a copy of `sourceEnv` with host secrets scrubbed, then merge explicit

@@ -64,7 +64,7 @@ export interface IdentityConfig {
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const AGENT_ID_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
+export const AGENT_ID_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
 
 const DEFAULT_CONFIG: IdentityConfig = {
   ttlMs: 24 * 60 * 60 * 1000,   // 24 hours
@@ -223,6 +223,26 @@ export function verifyAgent(name: AgentId): { valid: boolean; reason?: string } 
   }
 
   audit(name, 'verify', true, 'Valid');
+  return { valid: true };
+}
+
+/**
+ * Strictly read-only identity check for policy dry-runs.
+ * Never writes to `auditLog` and never auto-rotates expired identities.
+ */
+export function peekAgentVerification(name: AgentId): { valid: boolean; reason?: string } {
+  const identity = agentRegistry.get(name);
+  if (!identity) return { valid: false, reason: 'Agent not found in registry' };
+  if (identity.state === 'terminated') return { valid: false, reason: 'Agent is terminated' };
+  if (identity.state === 'suspended') return { valid: false, reason: 'Agent is suspended' };
+  if (Date.now() > identity.expiresAt) {
+    return config.rotateOnExpiry
+      ? { valid: true, reason: 'Identity expired (would auto-rotate on live execution)' }
+      : { valid: false, reason: 'Identity expired — rotation disabled' };
+  }
+  if (!verifySignature(identity)) {
+    return { valid: false, reason: 'Signature verification failed' };
+  }
   return { valid: true };
 }
 

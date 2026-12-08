@@ -26,6 +26,7 @@ import {
   // Manifest & Policy
   registerManifest,
   enforcePolicy,
+  evaluatePolicyDryRun,
   executeApproved,
   grantOverride,
   clearPolicySuspension,
@@ -36,10 +37,14 @@ import {
   Orchestrator,
   createAgentGuard,
   BulkheadBlockedError,
+  canonicalizeArgs,
   setAgentBudget,
   getAgentBudgetStatus,
   recordAndCheckBudget,
   onBudgetEvent,
+  onBudgetCallRecorded,
+  exportBudgetState,
+  hydrateBudgetState,
   createMcpProxyEngine,
   spawnMcpStdioProxy,
   buildProxyChildEnv,
@@ -1091,6 +1096,262 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     }
   });
 });
+
+// ─── 9. BULKHEAD v1.2 Hardening & Discovery Features ──────────────────────────
+
+describe('BULKHEAD v1.2 Hardening, Dry-Run, AI SDK Adapter & Audit Mode', () => {
+  beforeEach(() => {
+    initDefaultSquad();
+  });
+
+  it('canonicalizes JSON args across key reorderings and circular structures for reliable loop detection', () => {
+    expect(canonicalizeArgs({ b: 2, a: 1, nested: { z: true, y: false } })).toBe(
+      canonicalizeArgs({ nested: { y: false, z: true }, a: 1, b: 2 })
+    );
+
+    const cyclic: Record<string, unknown> = { ok: 1 };
+    cyclic.self = cyclic;
+    expect(() => canonicalizeArgs(cyclic)).not.toThrow();
+    expect(canonicalizeArgs(cyclic)).toContain('[Circular]');
+
+    setAgentBudget('qa', { maxConsecutiveIdenticalCalls: 2, autoSealOnBreach: true });
+    expect(recordAndCheckBudget('qa', 'run_tests', 0, canonicalizeArgs({ a: 1, b: 2 })).allowed).toBe(true);
+    expect(recordAndCheckBudget('qa', 'run_tests', 0, canonicalizeArgs({ b: 2, a: 1 })).allowed).toBe(true);
+    const loopTripped = recordAndCheckBudget('qa', 'run_tests', 0, canonicalizeArgs({ a: 1, b: 2 }));
+    expect(loopTripped.allowed).toBe(false);
+    expect(loopTripped.breachType).toBe('LOOP_DETECTED');
+  });
+
+  it('exports, notifies, and hydrates budget state across process restarts', () => {
+    const recorded: Array<{ agent: string; operation: string; costUsd: number }> = [];
+    const unsub = onBudgetCallRecorded(rec => {
+      recorded.push({ agent: rec.agent, operation: rec.operation, costUsd: rec.costUsd });
+    });
+
+    setAgentBudget('backend', { maxSpendUsdPerHour: 1.0, autoSealOnBreach: true });
+    expect(recordAndCheckBudget('backend', 'query_database', 0.6, '{"q":1}').allowed).toBe(true);
+    unsub();
+
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toEqual({ agent: 'backend', operation: 'query_database', costUsd: 0.6 });
+
+    const snapshot = exportBudgetState();
+    resetAllState();
+    initDefaultSquad();
+    hydrateBudgetState(snapshot);
+
+    expect(getAgentBudgetStatus('backend').usage.spendLastHourUsd).toBe(0.6);
+    const next = recordAndCheckBudget('backend', 'query_database', 0.5, '{"q":2}');
+    expect(next.allowed).toBe(false);
+    expect(next.breachType).toBe('SPEND_PER_HOUR');
+  });
+
+  it('evaluates policy dry-runs with zero side effects (no violations, no auto-seal)', () => {
+    const allowed = evaluatePolicyDryRun('backend', 'query_database');
+    expect(allowed.allowed).toBe(true);
+
+    const approvalNeeded = evaluatePolicyDryRun('backend', 'drop_database');
+    expect(approvalNeeded.allowed).toBe(false);
+    expect(approvalNeeded.requiresApproval).toBe(true);
+    expect(approvalNeeded.approvalChain).toEqual(['ops', 'commander']);
+
+    // Run 20 dry-run probes of an out-of-manifest op — must NEVER record violations or suspend agent
+    for (let i = 0; i < 20; i++) {
+      const denied = evaluatePolicyDryRun('design', 'drop_database');
+      expect(denied.allowed).toBe(false);
+    }
+
+    expect(getViolations('design')).toHaveLength(0);
+    expect(isPolicySuspended('design')).toBe(false);
+    expect(verifyAgent('design').valid).toBe(true);
+  });
+
+  it('fails fast in createAgentGuard on unmanifested escalated operations without queueing dead approvals', async () => {
+    registerManifest({
+      agent: 'custom-worker',
+      escalationTarget: 'ops',
+      escalationStrategy: 'delegate',
+      maxViolationsBeforeSuspend: 5,
+      operations: [
+        { name: 'read_item', category: 'core', description: 'Read item', requiresApproval: false },
+      ],
+    });
+    initializeAgent('custom-worker');
+
+    let approvalTriggered = false;
+    const guard = createAgentGuard({
+      agent: 'custom-worker',
+      onApprovalRequired: async () => {
+        approvalTriggered = true;
+        return { approved: true, approvers: ['ops'] };
+      },
+    });
+
+    const unmanifested = guard.wrap('delete_everything', async () => 'boom');
+    await expect(unmanifested()).rejects.toMatchObject({
+      name: 'BulkheadBlockedError',
+      code: 'POLICY_DENIED',
+    });
+    expect(approvalTriggered).toBe(false);
+  });
+
+  it('wraps Vercel AI SDK tool objects via wrapAiSdkTools while preserving metadata and enforcing chains', async () => {
+    const guard = createAgentGuard({
+      agent: 'backend',
+      onApprovalRequired: async () => ({ approved: true, approvers: ['ops', 'commander'] }),
+    });
+
+    const rawTools = {
+      query_database: {
+        description: 'Run a read-only SQL query',
+        parameters: { type: 'object', properties: { sql: { type: 'string' } } },
+        execute: async ({ sql }: { sql: string }) => ({ rows: [sql] }),
+      },
+      drop_database: {
+        description: 'Drop a table',
+        parameters: { type: 'object', properties: { table: { type: 'string' } } },
+        execute: async ({ table }: { table: string }) => ({ dropped: table }),
+      },
+    };
+
+    const wrapped = guard.wrapAiSdkTools(rawTools, {
+      query_database: { requiredPermissions: ['read'] },
+      drop_database: { requiredPermissions: ['execute'] },
+    });
+
+    expect(wrapped.query_database.description).toBe('Run a read-only SQL query');
+    expect(wrapped.query_database.parameters).toEqual(rawTools.query_database.parameters);
+    await expect(wrapped.query_database.execute({ sql: 'SELECT 1' })).resolves.toEqual({ rows: ['SELECT 1'] });
+    await expect(wrapped.drop_database.execute({ table: 'logs' })).resolves.toEqual({ dropped: 'logs' });
+  });
+
+  it('supports MCP proxy audit mode without blocking or auto-sealing and builds a discovered starter policy', async () => {
+    const auditEvents: GuardAuditEvent[] = [];
+    const engine = createMcpProxyEngine({
+      mode: 'audit',
+      policy: {
+        agent: 'backend',
+        defaultAction: 'deny',
+        allow: ['read_users'],
+        requireApproval: ['delete_user'],
+        deny: ['exec_shell'],
+        budget: { maxConsecutiveIdenticalCalls: 1, autoSealOnBreach: true },
+      },
+      onAudit: ev => {
+        auditEvents.push(ev);
+      },
+    });
+
+    // Denied tool forwards in audit mode and records audit_would_block
+    const r1 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'exec_shell', arguments: { cmd: 'ls' } } })
+    );
+    expect(r1.action).toBe('forward');
+
+    // Approval-required tool forwards in audit mode without waiting
+    const r2 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'delete_user', arguments: { id: 7 } } })
+    );
+    expect(r2.action).toBe('forward');
+
+    // Repeated identical tool calls would trip loop guard, but audit mode must NEVER block or auto-seal
+    const r3 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_orders', arguments: { page: 1 } } })
+    );
+    const r4 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_orders', arguments: { page: 1 } } })
+    );
+    expect(r3.action).toBe('forward');
+    expect(r4.action).toBe('forward');
+    expect(verifyAgent('backend').valid).toBe(true);
+    expect(auditEvents.filter(e => e.outcome === 'audit_would_block').length).toBeGreaterThanOrEqual(3);
+
+    // Discovered starter policy classifies observed tools cleanly (including camelCase risky names)
+    await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'deleteUser', arguments: { id: 9 } } })
+    );
+    const discovered = engine.buildDiscoveredPolicy();
+    expect(engine.getObservedTools()).toEqual(['deleteUser', 'delete_user', 'exec_shell', 'list_orders']);
+    expect(discovered.defaultAction).toBe('deny');
+    expect(discovered.allow).toContain('list_orders');
+    expect(discovered.requireApproval).toContain('delete_user');
+    expect(discovered.requireApproval).toContain('deleteUser');
+    expect(discovered.deny).toContain('exec_shell');
+  });
+
+  it('closes P1 hardening cases: __proto__ canonicalization, NaN hydration rejection, pure dry-run auditLog, AI SDK loop detection with changing toolCallId, webhook URL scrubbing, and audit mode never auto-sealing pre-existing budgets', async () => {
+    // 1. P1-5: __proto__ own property must not collide with object without it
+    const withProto = JSON.parse('{"__proto__":{"admin":true},"x":1}');
+    const withoutProto = { x: 1 };
+    expect(canonicalizeArgs(withProto)).not.toBe(canonicalizeArgs(withoutProto));
+
+    // 2. P1-5: NaN / negative costUsd or timestamp during hydrateBudgetState must be ignored (never poison spend cap)
+    setAgentBudget('backend', { maxSpendUsdPerHour: 1.0, autoSealOnBreach: true });
+    hydrateBudgetState({
+      calls: [
+        { agent: 'backend', timestamp: Number.NaN, operation: 'op', costUsd: Number.NaN, fingerprint: 'bad' },
+        { agent: 'backend', timestamp: Date.now(), operation: 'op', costUsd: Number.NaN, fingerprint: 'bad2' },
+        { agent: 'backend', timestamp: Date.now(), operation: 'op', costUsd: -50, fingerprint: 'bad3' },
+      ],
+    });
+    expect(getAgentBudgetStatus('backend').usage.spendLastHourUsd).toBe(0);
+    expect(recordAndCheckBudget('backend', 'query_database', 1.5, '{"q":1}').allowed).toBe(false);
+
+    // 3. P1-6: evaluatePolicyDryRun must NOT append to identity auditLog
+    resetAllState();
+    initDefaultSquad();
+    const auditBefore = getAuditLog('design').length;
+    for (let i = 0; i < 5; i++) {
+      expect(evaluatePolicyDryRun('design', 'drop_database').allowed).toBe(false);
+    }
+    expect(getAuditLog('design').length).toBe(auditBefore);
+
+    // 4. P1-4: wrapAiSdkTools must detect identical-input loops even when Vercel AI SDK passes changing toolCallId/messages
+    setAgentBudget('backend', { maxConsecutiveIdenticalCalls: 2, autoSealOnBreach: true });
+    const guard = createAgentGuard({ agent: 'backend' });
+    const aiTools = guard.wrapAiSdkTools({
+      query_database: {
+        description: 'Read SQL',
+        execute: async (input: { sql: string }) => input.sql,
+      },
+    });
+    await aiTools.query_database.execute({ sql: 'SELECT 1' }, { toolCallId: 'call_1', messages: [{ role: 'user', content: 'a' }] });
+    await aiTools.query_database.execute({ sql: 'SELECT 1' }, { toolCallId: 'call_2', messages: [{ role: 'user', content: 'b' }] });
+    await expect(
+      aiTools.query_database.execute({ sql: 'SELECT 1' }, { toolCallId: 'call_3', messages: [{ role: 'user', content: 'c' }] })
+    ).rejects.toMatchObject({ code: 'BUDGET_EXCEEDED' });
+
+    // 5. P1-3: SLACK/DISCORD/GENERIC webhook URLs must NEVER leak into MCP child env even if listed in passThroughEnv
+    process.env.SLACK_WEBHOOK_URL = 'https://hooks.slack.com/services/T000/B000/SECRET';
+    process.env.DISCORD_WEBHOOK_URL = 'https://discord.com/api/webhooks/123/SECRET';
+    try {
+      const childEnv = buildProxyChildEnv(['SLACK_WEBHOOK_URL', 'DISCORD_WEBHOOK_URL']);
+      expect(childEnv.SLACK_WEBHOOK_URL).toBeUndefined();
+      expect(childEnv.DISCORD_WEBHOOK_URL).toBeUndefined();
+    } finally {
+      delete process.env.SLACK_WEBHOOK_URL;
+      delete process.env.DISCORD_WEBHOOK_URL;
+    }
+
+    // 6. P1-2: MCP proxy audit mode must NEVER auto-seal even when a pre-existing autoSealOnBreach budget exists in memory
+    resetAllState();
+    initDefaultSquad();
+    setAgentBudget('backend', { maxConsecutiveIdenticalCalls: 1, autoSealOnBreach: true });
+    const auditProxy = createMcpProxyEngine({
+      mode: 'audit',
+      policy: { agent: 'backend', defaultAction: 'allow' },
+    });
+    await auditProxy.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_rows', arguments: { p: 1 } } })
+    );
+    const second = await auditProxy.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_rows', arguments: { p: 1 } } })
+    );
+    expect(second.action).toBe('forward');
+    expect(verifyAgent('backend').valid).toBe(true);
+  });
+});
+
 
 
 

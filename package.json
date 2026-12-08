@@ -1,6 +1,6 @@
 {
   "name": "@bulkhead/agent-security",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "BULKHEAD — Compartmentalized security, cryptographic identity, RBAC, runaway budget kill-switches, and transparent MCP proxy containment for autonomous TypeScript AI agents.",
   "type": "module",
   "main": "./dist/index.js",

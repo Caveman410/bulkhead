@@ -24,17 +24,25 @@ import { getAgent, initializeAgent, verifyAgent } from './agent_identity.js';
 import type { AgentManifest } from './agent_manifest.js';
 import { executeApproved, getManifest, registerManifest } from './agent_manifest.js';
 import type { AgentBudgetPolicy } from './budget_guard.js';
-import { recordAndCheckBudget, setAgentBudget } from './budget_guard.js';
+import { canonicalizeArgs, recordAndCheckBudget, setAgentBudget } from './budget_guard.js';
 import type { ApprovalRequestContext, ApprovalResolution, GuardAuditEvent } from './tool_guard.js';
 import { buildScrubbedEnv } from '../tools/builtin_tools.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type McpRuleAction = 'allow' | 'deny' | 'require_approval';
+export type McpProxyMode = 'enforce' | 'audit';
 
 export interface McpProxyPolicyConfig {
   /** BULKHEAD agent compartment ID represented by this MCP client session. */
   agent: AgentId;
+  /**
+   * Enforcement mode:
+   * - `'enforce'` (default): blocks denied/unapproved/over-budget calls and auto-seals on breach.
+   * - `'audit'`: shadow discovery mode — never blocks policy/budget/approval rules and never auto-seals;
+   *   logs `audit_would_block` events and records observed tool names for starter policy generation.
+   */
+  mode?: McpProxyMode;
   /** Action applied to tools that do not match an explicit list. */
   defaultAction: McpRuleAction;
   /** Required independent approvers for tools matching `requireApproval` or `defaultAction: 'require_approval'`. */
@@ -59,8 +67,12 @@ export interface McpProxyPolicyConfig {
 
 export interface McpProxyEngineOptions {
   policy: McpProxyPolicyConfig;
+  /** Optional override for `policy.mode` (`'enforce'` or `'audit'`). */
+  mode?: McpProxyMode;
   onApprovalRequired?: (context: ApprovalRequestContext) => Promise<ApprovalResolution>;
   onAudit?: (event: GuardAuditEvent) => void | Promise<void>;
+  /** Optional callback invoked whenever a `tools/call` tool name is observed. */
+  onToolObserved?: (toolName: string, action: McpRuleAction) => void;
 }
 
 export type ProxyInterceptResult =
@@ -69,6 +81,8 @@ export type ProxyInterceptResult =
 
 export interface McpProxyEngine {
   handleClientLine(rawLine: string): Promise<ProxyInterceptResult>;
+  getObservedTools(): string[];
+  buildDiscoveredPolicy(): McpProxyPolicyConfig;
 }
 
 export interface SpawnMcpProxyOptions extends McpProxyEngineOptions {
@@ -81,6 +95,7 @@ export interface SpawnMcpProxyOptions extends McpProxyEngineOptions {
 
 export interface SpawnedMcpProxy {
   child: ChildProcess;
+  engine: McpProxyEngine;
   stop(): void;
 }
 
@@ -90,6 +105,10 @@ const NEVER_PASSTHROUGH_KEYS = new Set([
   'BULKHEAD_SECRET',
   'BULKHEAD_APPROVAL_SECRET',
   'BULKHEAD_ADMIN_TOKEN',
+  'SLACK_WEBHOOK_URL',
+  'DISCORD_WEBHOOK_URL',
+  'GENERIC_WEBHOOK_URL',
+  'GENERIC_WEBHOOK_SECRET',
 ]);
 
 /**
@@ -196,14 +215,22 @@ async function emitAuditSafe(
 
 // ─── Proxy Interception Engine ────────────────────────────────────────────────
 
+const RISKY_TOOL_NAME_RE =
+  /(^|[_.-])(delete|drop|remove|destroy|exec|shell|bash|run|refund|charge|transfer|payout|wire|write|update|create|mutate|insert|alter|truncate|merge|push|force|deploy|publish|grant|revoke|admin|kill|terminate|cancel)($|[_.-])/i;
+
 export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEngine {
-  const { policy, onApprovalRequired, onAudit } = options;
+  const { policy, onApprovalRequired, onAudit, onToolObserved } = options;
+  const mode: McpProxyMode = options.mode ?? policy.mode ?? 'enforce';
   const agent = policy.agent;
   const chain = policy.approvalChain?.length ? [...policy.approvalChain] : ['commander'];
+  const observedTools = new Set<string>();
 
-  // Apply configured budget policy immediately
+  // Apply configured budget policy immediately (never auto-seal during audit discovery mode)
   if (policy.budget) {
-    setAgentBudget(agent, policy.budget);
+    setAgentBudget(
+      agent,
+      mode === 'audit' ? { ...policy.budget, autoSealOnBreach: false } : policy.budget
+    );
   }
 
   // Ensure agent has an active identity & manifest synced with approval rules so `executeApproved` works cleanly
@@ -253,7 +280,47 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
     });
   };
 
+  function getObservedTools(): string[] {
+    return Array.from(observedTools).sort();
+  }
+
+  function buildDiscoveredPolicy(): McpProxyPolicyConfig {
+    const sorted = getObservedTools();
+    const allow = new Set<string>(policy.allow ?? []);
+    const requireApproval = new Set<string>(policy.requireApproval ?? []);
+    const deny = new Set<string>(policy.deny ?? []);
+
+    for (const toolName of sorted) {
+      if (deny.has(toolName) || requireApproval.has(toolName) || allow.has(toolName)) continue;
+      const camelNormalized = toolName.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+      if (RISKY_TOOL_NAME_RE.test(camelNormalized)) {
+        requireApproval.add(toolName);
+      } else {
+        allow.add(toolName);
+      }
+    }
+
+    return {
+      agent,
+      defaultAction: 'deny',
+      approvalChain: [...chain],
+      allow: Array.from(allow).sort(),
+      requireApproval: Array.from(requireApproval).sort(),
+      deny: Array.from(deny).sort(),
+      ...(policy.toolCostsUsd ? { toolCostsUsd: { ...policy.toolCostsUsd } } : {}),
+      budget: policy.budget ?? {
+        maxCallsPerMinute: 30,
+        maxSpendUsdPerHour: 10,
+        maxConsecutiveIdenticalCalls: 4,
+        autoSealOnBreach: true,
+      },
+      ...(policy.passThroughEnv?.length ? { passThroughEnv: [...policy.passThroughEnv] } : {}),
+    };
+  }
+
   return {
+    getObservedTools,
+    buildDiscoveredPolicy,
     async handleClientLine(rawLine: string): Promise<ProxyInterceptResult> {
       const trimmed = rawLine.trim();
       if (!trimmed) {
@@ -329,7 +396,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         };
       }
 
-      // 1. Verify active, unsealed cryptographic identity
+      // 1. Verify active, unsealed cryptographic identity (explicit operator seal always applies)
       const idCheck = verifyAgent(agent);
       if (!idCheck.valid) {
         const reason = `Agent "${agent}" failed identity check: ${idCheck.reason}`;
@@ -351,8 +418,30 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 
       // 2. Declarative proxy rule check (`deny` > `requireApproval` > `allow` > `defaultAction`)
       const ruleAction = resolveMcpToolAction(toolName, policy);
+      observedTools.add(toolName);
+      if (onToolObserved) {
+        try {
+          onToolObserved(toolName, ruleAction);
+        } catch {
+          // Discovery observer must never break enforcement
+        }
+      }
+
       if (ruleAction === 'deny') {
         const reason = `MCP tool "${toolName}" is denied by BULKHEAD proxy policy for "${agent}"`;
+        if (mode === 'audit') {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'audit_would_block',
+            code: 'POLICY_DENIED',
+            reason: `[AUDIT MODE] Would block: ${reason}`,
+            durationMs: Date.now() - start,
+          });
+          return { action: 'forward', rawLine };
+        }
         await emitAuditSafe(onAudit, {
           requestId,
           timestamp: Date.now(),
@@ -369,17 +458,36 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         };
       }
 
-      // 3. Budget & runaway-loop kill-switch check
+      // 3. Budget & runaway-loop kill-switch check (using canonical key-sorted args; audit mode never auto-seals or emits breach events)
       const costUsd = resolveMcpToolCostUsd(toolName, policy.toolCostsUsd);
-      const budgetResult = recordAndCheckBudget(agent, toolName, costUsd, JSON.stringify(toolArgs));
+      const budgetResult = recordAndCheckBudget(
+        agent,
+        toolName,
+        costUsd,
+        canonicalizeArgs(toolArgs),
+        { allowAutoSeal: mode !== 'audit', emitEvents: mode !== 'audit' }
+      );
       if (!budgetResult.allowed) {
+        if (mode === 'audit') {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'audit_would_block',
+            code: 'BUDGET_EXCEEDED',
+            reason: `[AUDIT MODE] Would block: ${budgetResult.reason}`,
+            durationMs: Date.now() - start,
+          });
+          return { action: 'forward', rawLine };
+        }
         await emitAuditSafe(onAudit, {
           requestId,
           timestamp: Date.now(),
           agent,
           operation: toolName,
           outcome: 'blocked',
-          code: 'POLICY_DENIED',
+          code: 'BUDGET_EXCEEDED',
           reason: budgetResult.reason,
           durationMs: Date.now() - start,
         });
@@ -396,6 +504,20 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       // 4. Approval gate if required
       let usedApprovers: AgentId[] | undefined;
       if (ruleAction === 'require_approval') {
+        if (mode === 'audit') {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'audit_would_block',
+            code: 'APPROVAL_REQUIRED',
+            reason: `[AUDIT MODE] Would require approval from [${chain.join(' -> ')}] for "${toolName}"`,
+            durationMs: Date.now() - start,
+          });
+          return { action: 'forward', rawLine };
+        }
+
         syncManifestOperation(toolName);
 
         if (!onApprovalRequired) {
@@ -558,5 +680,5 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
     }
   };
 
-  return { child, stop };
+  return { child, engine, stop };
 }

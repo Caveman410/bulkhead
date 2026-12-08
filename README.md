@@ -18,7 +18,7 @@ In naval engineering, bulkheads seal a hull into watertight compartments so a br
 ## Install
 
 ```bash
-npm install @bulkhead/agent-security
+npm install github:Caveman410/bulkhead
 ```
 
 Set a signing secret (minimum 32 characters) before initializing agents:
@@ -156,7 +156,13 @@ Put BULKHEAD in front of **any existing third-party MCP stdio server** (Postgres
 
 ```bash
 export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
-npx -p @bulkhead/agent-security bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+```
+
+Want to discover every tool a server calls before enforcing? Run in **audit mode** (`--mode audit --emit-policy ./discovered.policy.json`) — BULKHEAD logs `audit_would_block` events without blocking or auto-sealing, and emits a starter policy file on exit:
+
+```bash
+npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --env-file ./.env --policy ./policy.json --mode audit --emit-policy ./discovered.policy.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
 Example `policy.json`:
@@ -186,10 +192,10 @@ Every `tools/call` JSON-RPC request is intercepted before reaching the downstrea
 
 ## Drop-In MCP & AI SDK Tool Guard (5 Lines)
 
-Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK `execute` callback without rewriting your agent stack:
+Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK `{ description, parameters, execute }` tool object without rewriting your agent stack:
 
 ```ts
-import { initializeAgent, setAgentBudget, createAgentGuard } from '@bulkhead/agent-security';
+import { initializeAgent, setAgentBudget, createAgentGuard, evaluatePolicyDryRun } from '@bulkhead/agent-security';
 
 initializeAgent('backend');
 setAgentBudget('backend', {
@@ -214,9 +220,12 @@ const safeTools = guard.wrapToolMap({
 
 await safeTools.query_database('SELECT 1'); // allowed immediately
 await safeTools.drop_database('sessions');  // pauses -> runs onApprovalRequired -> verified via executeApproved()
+
+// Side-effect-free policy dry-run (never increments violations or auto-seals)
+const preview = evaluatePolicyDryRun('backend', 'drop_database');
 ```
 
-For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
+For Vercel AI SDK tool objects, call `guard.wrapAiSdkTools({ query_database: { description: '...', parameters: schema, execute: async (input) => ... } })` to keep every schema and metadata field intact while gating `execute`. For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
 
 ---
 

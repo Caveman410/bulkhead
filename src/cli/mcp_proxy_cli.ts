@@ -8,18 +8,54 @@
  *   BULKHEAD_SECRET=... bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { McpProxyPolicyConfig } from '../core/mcp_proxy.js';
+import type { McpProxyMode, McpProxyPolicyConfig } from '../core/mcp_proxy.js';
 import { spawnMcpStdioProxy } from '../core/mcp_proxy.js';
+
+function loadEnvFile(filePath: string): void {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    throw new Error(`--env-file not found: ${abs}`);
+  }
+  const lines = readFileSync(abs, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ')) {
+      line = line.slice('export '.length).trim();
+    }
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    } else {
+      const commentIdx = val.indexOf(' #');
+      if (commentIdx >= 0) {
+        val = val.slice(0, commentIdx).trim();
+      }
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
 
 function printUsage(): void {
   process.stderr.write(
     [
       'Usage:',
-      '  bulkhead-mcp-proxy --policy <policy.json> -- <mcp-server-cmd> [args...]',
+      '  bulkhead-mcp-proxy --policy <policy.json> [--env-file <.env>] [--mode enforce|audit] [--emit-policy <out.json>] -- <mcp-server-cmd> [args...]',
       '',
-      'Required environment:',
+      'Flags:',
+      '  --policy, -p <file>     Path to MCP proxy policy JSON',
+      '  --env-file <file>       Load BULKHEAD_SECRET and other vars from a .env file (avoids secrets in IDE JSON)',
+      '  --mode enforce|audit    "enforce" (default) blocks violations; "audit" logs audit_would_block without blocking',
+      '  --emit-policy <file>    Write a discovered starter policy JSON on exit based on observed tool calls',
+      '',
+      'Required environment (or via --env-file):',
       '  BULKHEAD_SECRET   HMAC-SHA256 signing secret (min 32 characters)',
       '',
       'Example policy.json:',
@@ -54,10 +90,30 @@ function main(): void {
   }
 
   let policyPath = '';
+  let envFilePath = '';
+  let emitPolicyPath = '';
+  let modeOverride: McpProxyMode | undefined;
+
   for (let i = 0; i < proxyArgs.length; i++) {
-    if ((proxyArgs[i] === '--policy' || proxyArgs[i] === '-p') && proxyArgs[i + 1]) {
+    const flag = proxyArgs[i];
+    if ((flag === '--policy' || flag === '-p') && proxyArgs[i + 1]) {
       policyPath = proxyArgs[++i];
+    } else if (flag === '--env-file' && proxyArgs[i + 1]) {
+      envFilePath = proxyArgs[++i];
+    } else if (flag === '--emit-policy' && proxyArgs[i + 1]) {
+      emitPolicyPath = proxyArgs[++i];
+    } else if (flag === '--mode' && proxyArgs[i + 1]) {
+      const m = proxyArgs[++i];
+      if (m !== 'enforce' && m !== 'audit') {
+        process.stderr.write(`[BULKHEAD] Invalid --mode "${m}". Must be "enforce" or "audit".\n`);
+        process.exit(1);
+      }
+      modeOverride = m;
     }
+  }
+
+  if (envFilePath) {
+    loadEnvFile(envFilePath);
   }
 
   if (!policyPath) {
@@ -73,6 +129,7 @@ function main(): void {
     command,
     args,
     policy,
+    mode: modeOverride,
     onAudit: ev => {
       process.stderr.write(
         `[BULKHEAD:${ev.outcome.toUpperCase()}] agent=${ev.agent} tool=${ev.operation} reason="${ev.reason}"\n`
@@ -80,15 +137,33 @@ function main(): void {
     },
   });
 
+  let emitted = false;
+  const flushPolicy = (): void => {
+    if (emitted || !emitPolicyPath) return;
+    emitted = true;
+    try {
+      const discovered = proxy.engine.buildDiscoveredPolicy();
+      writeFileSync(resolve(emitPolicyPath), JSON.stringify(discovered, null, 2) + '\n', 'utf8');
+      process.stderr.write(
+        `[BULKHEAD] Wrote discovered policy (${proxy.engine.getObservedTools().length} tools observed) to ${resolve(emitPolicyPath)}\n`
+      );
+    } catch (err) {
+      process.stderr.write(`[BULKHEAD] Failed to emit policy: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+  };
+
   proxy.child.on('exit', code => {
+    flushPolicy();
     process.exit(code ?? 0);
   });
 
   process.on('SIGINT', () => {
+    flushPolicy();
     proxy.stop();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
+    flushPolicy();
     proxy.stop();
     process.exit(0);
   });

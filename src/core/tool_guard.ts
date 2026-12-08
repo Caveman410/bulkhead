@@ -19,7 +19,7 @@ import type { PermissionScope } from './agent_roles.js';
 import { hasPermission } from './agent_roles.js';
 import type { PolicyDecision } from './agent_manifest.js';
 import { enforcePolicy, executeApproved } from './agent_manifest.js';
-import { recordAndCheckBudget } from './budget_guard.js';
+import { canonicalizeArgs, recordAndCheckBudget } from './budget_guard.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -80,7 +80,7 @@ export interface GuardAuditEvent {
   timestamp: number;
   agent: AgentId;
   operation: string;
-  outcome: 'allowed' | 'blocked' | 'error';
+  outcome: 'allowed' | 'blocked' | 'error' | 'audit_would_block';
   code?: GuardBlockCode;
   reason: string;
   approvers?: AgentId[];
@@ -105,11 +105,29 @@ export interface WrapOperationOptions {
   approvedBy?: AgentId | AgentId[];
   /** Optional estimated USD cost per invocation fed into `recordAndCheckBudget()`. */
   estimatedCostUsd?: number;
+  /**
+   * Optional projector selecting which invocation arguments participate in loop
+   * fingerprinting and approval payload previews (e.g., ignoring Vercel AI SDK's
+   * per-call `{ toolCallId, messages, abortSignal }` second parameter).
+   */
+  fingerprintArgs?: (...args: unknown[]) => unknown[];
 }
 
 export interface McpToolResponse {
   content: Array<{ type: 'text'; text: string }>;
   isError?: boolean;
+}
+
+/**
+ * Structural shape matching Vercel AI SDK `tool({ description, parameters, execute })`
+ * definitions (compatible with `ai` v3/v4/v5 without adding any runtime dependency).
+ */
+export interface AiSdkToolLike<TInput = any, TResult = any> {
+  description?: string;
+  parameters?: unknown;
+  inputSchema?: unknown;
+  execute?: (input: TInput, options?: unknown) => Promise<TResult> | TResult;
+  [key: string]: unknown;
 }
 
 export interface AgentGuard {
@@ -121,7 +139,7 @@ export interface AgentGuard {
     options?: WrapOperationOptions
   ): (...args: TArgs) => Promise<TResult>;
 
-  /** Wrap a map of named tool functions (e.g., AI SDK / OpenAI tool handlers) in one call. */
+  /** Wrap a map of named tool functions (e.g., OpenAI / Anthropic handlers) in one call. */
   wrapToolMap<
     TMap extends Record<string, (...args: never[]) => unknown>
   >(
@@ -130,6 +148,15 @@ export interface AgentGuard {
   ): {
     [K in keyof TMap]: (...args: Parameters<TMap[K]>) => Promise<Awaited<ReturnType<TMap[K]>>>;
   };
+
+  /**
+   * Wrap a map of Vercel AI SDK tool objects (`{ description, parameters, execute }`),
+   * preserving schemas & metadata while gating every `execute` callback through BULKHEAD.
+   */
+  wrapAiSdkTools<TMap extends Record<string, AiSdkToolLike>>(
+    tools: TMap,
+    optionsByTool?: Partial<Record<keyof TMap, WrapOperationOptions>>
+  ): TMap;
 
   /**
    * Wrap an MCP CallTool handler. By default (`failMode: 'mcp-error'`),
@@ -216,17 +243,12 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
       }
 
       // 2b. Budget & runaway-loop kill-switch check (when configured for agent)
+      const projectedArgs = wrapOpts.fingerprintArgs ? wrapOpts.fingerprintArgs(...args) : args;
       const budgetResult = recordAndCheckBudget(
         agent,
         operation,
         wrapOpts.estimatedCostUsd ?? 0,
-        (() => {
-          try {
-            return JSON.stringify(args);
-          } catch {
-            return '';
-          }
-        })()
+        canonicalizeArgs(projectedArgs)
       );
       if (!budgetResult.allowed) {
         await emitAudit(onAudit, {
@@ -252,7 +274,12 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
       let usedApprovers: AgentId[] | undefined;
 
       if (!decision.allowed) {
-        if (!decision.requiresApproval) {
+        // Fail fast if denied OR escalated for an operation not present in the agent's manifest
+        // (avoids queueing a human approval that executeApproved() would reject afterward)
+        if (!decision.requiresApproval || !decision.approvalChain?.length) {
+          const reason = decision.escalatedTo
+            ? `${decision.reason}. Register "${operation}" in "${agent}"'s manifest via registerManifest() or BULKHEAD_POLICY_FILE before invoking.`
+            : decision.reason;
           await emitAudit(onAudit, {
             requestId,
             timestamp: Date.now(),
@@ -260,20 +287,20 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             operation,
             outcome: 'blocked',
             code: 'POLICY_DENIED',
-            reason: decision.reason,
+            reason,
             durationMs: Date.now() - start,
           });
           throw new BulkheadBlockedError({
             code: 'POLICY_DENIED',
             agent,
             operation,
-            message: decision.reason,
+            message: reason,
             decision,
           });
         }
 
         // Requires approval — check explicit approvedBy or async onApprovalRequired bridge
-        const requiredChain = decision.approvalChain ?? [];
+        const requiredChain = decision.approvalChain;
         let candidateApprovers: AgentId | AgentId[] | undefined = wrapOpts.approvedBy;
 
         if (!candidateApprovers) {
@@ -303,7 +330,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             requestId,
             agent,
             operation,
-            args,
+            args: projectedArgs,
             approvalChain: requiredChain,
             decision,
           });
@@ -417,6 +444,35 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
     return wrapped;
   }
 
+  function wrapAiSdkTools<TMap extends Record<string, AiSdkToolLike>>(
+    tools: TMap,
+    optionsByTool: Partial<Record<keyof TMap, WrapOperationOptions>> = {}
+  ): TMap {
+    const wrapped = {} as TMap;
+    for (const key of Object.keys(tools) as Array<keyof TMap>) {
+      const def = tools[key];
+      if (def && typeof def.execute === 'function') {
+        const originalExecute = def.execute.bind(def);
+        const toolOpts = optionsByTool[key];
+        const guardedExecute = wrap(
+          String(key),
+          (input: unknown, execOptions?: unknown) => originalExecute(input, execOptions),
+          {
+            ...toolOpts,
+            fingerprintArgs: toolOpts?.fingerprintArgs ?? ((input: unknown) => [input]),
+          }
+        );
+        wrapped[key] = {
+          ...def,
+          execute: guardedExecute,
+        };
+      } else {
+        wrapped[key] = def;
+      }
+    }
+    return wrapped;
+  }
+
   function wrapMcpHandler<TInput, TResult extends McpToolResponse>(
     operation: string,
     handler: (input: TInput) => Promise<TResult> | TResult,
@@ -449,6 +505,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
     agent,
     wrap,
     wrapToolMap,
+    wrapAiSdkTools,
     wrapMcpHandler,
   };
 }

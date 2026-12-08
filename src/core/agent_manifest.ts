@@ -13,6 +13,7 @@
 
 import {
   getAgent,
+  peekAgentVerification,
   suspendAgent,
   verifyAgent,
   type AgentId,
@@ -282,6 +283,31 @@ function checkAgentNotContained(agent: AgentId): PolicyDecision | null {
   return null;
 }
 
+/** Strictly read-only containment check for dry-runs (never logs to auditLog or auto-rotates identity). */
+function peekAgentNotContained(agent: AgentId): PolicyDecision | null {
+  if (policySuspendedAgents.has(agent)) {
+    return {
+      allowed: false,
+      reason: `Compartment sealed: agent "${agent}" is suspended due to policy violations`,
+      requiresApproval: false,
+    };
+  }
+
+  const identity = getAgent(agent);
+  if (identity) {
+    const verification = peekAgentVerification(agent);
+    if (!verification.valid) {
+      return {
+        allowed: false,
+        reason: `Identity gate blocked "${agent}": ${verification.reason}`,
+        requiresApproval: false,
+      };
+    }
+  }
+
+  return null;
+}
+
 // ─── Policy Override Management ───────────────────────────────────────────────
 
 export function grantOverride(
@@ -348,6 +374,12 @@ function getActiveOverride(agent: AgentId, operation: string): PolicyOverride | 
   return overrides.find(o => o.agent === agent && o.operation === operation);
 }
 
+/** Strictly read-only override lookup for dry-runs (never mutates overrides[] or emits events). */
+function peekActiveOverride(agent: AgentId, operation: string): PolicyOverride | undefined {
+  const now = Date.now();
+  return overrides.find(o => o.agent === agent && o.operation === operation && o.expiresAt > now);
+}
+
 // ─── Rate Limit & Cooldown Helpers ────────────────────────────────────────────
 
 function checkRateLimit(agent: AgentId, op: Operation): { allowed: boolean; reason?: string } {
@@ -366,6 +398,23 @@ function checkRateLimit(agent: AgentId, op: Operation): { allowed: boolean; reas
     };
   }
 
+  return { allowed: true };
+}
+
+/** Strictly read-only rate limit check for dry-runs (never mutates rateLimits map). */
+function peekRateLimit(agent: AgentId, op: Operation): { allowed: boolean; reason?: string } {
+  if (!op.maxExecutionsPerHour) return { allowed: true };
+  const key = `${agent}:${op.name}`;
+  const entry = rateLimits.get(key);
+  if (!entry) return { allowed: true };
+  const oneHourAgo = Date.now() - 3_600_000;
+  const recentCount = entry.timestamps.filter(t => t > oneHourAgo).length;
+  if (recentCount >= op.maxExecutionsPerHour) {
+    return {
+      allowed: false,
+      reason: `Rate limit exceeded: ${recentCount}/${op.maxExecutionsPerHour} per hour`,
+    };
+  }
   return { allowed: true };
 }
 
@@ -567,6 +616,89 @@ export function enforcePolicy(
   };
   emit({ type: 'policy_enforced', decision, agent, operation: operationName });
   return decision;
+}
+
+/**
+ * Strictly side-effect-free policy simulation (dry-run).
+ * Never records violations, never triggers auto-suspension, never mutates cooldowns
+ * or hourly execution counters, and never emits policy events.
+ */
+export function evaluatePolicyDryRun(agent: AgentId, operationName: string): PolicyDecision {
+  const contained = peekAgentNotContained(agent);
+  if (contained) return contained;
+
+  const manifest = manifests.get(agent);
+  if (!manifest) {
+    return {
+      allowed: false,
+      reason: `No capability manifest registered for "${agent}" (add to BULKHEAD_POLICY_FILE or call registerManifest())`,
+      requiresApproval: false,
+    };
+  }
+
+  const op = manifest.operations.find(o => o.name === operationName);
+  if (!op) {
+    const override = peekActiveOverride(agent, operationName);
+    if (override) {
+      return {
+        allowed: true,
+        reason: `Would be allowed via active override granted by ${override.grantedBy}: ${override.reason}`,
+        requiresApproval: false,
+      };
+    }
+    return {
+      allowed: false,
+      reason: `Operation "${operationName}" is not registered in "${agent}"'s manifest`,
+      requiresApproval: false,
+    };
+  }
+
+  const cooldownResult = checkCooldown(agent, op);
+  if (!cooldownResult.allowed) {
+    return {
+      allowed: false,
+      reason: `Cooldown active for "${operationName}"`,
+      requiresApproval: false,
+      cooldownRemainingMs: cooldownResult.remainingMs,
+    };
+  }
+
+  const rateResult = peekRateLimit(agent, op);
+  if (!rateResult.allowed) {
+    return {
+      allowed: false,
+      reason: rateResult.reason!,
+      requiresApproval: false,
+    };
+  }
+
+  if (op.requiresApproval) {
+    const override = peekActiveOverride(agent, operationName);
+    if (override) {
+      return {
+        allowed: true,
+        reason: `Would be allowed via active override granted by ${override.grantedBy}: ${override.reason}`,
+        requiresApproval: false,
+      };
+    }
+    const requiredChain = op.approvalChain?.length
+      ? [...op.approvalChain]
+      : manifest.escalationTarget
+        ? [manifest.escalationTarget]
+        : ['commander'];
+    return {
+      allowed: false,
+      reason: `Operation "${operationName}" (${op.category}) requires independent approval from [${requiredChain.join(' -> ')}]`,
+      requiresApproval: true,
+      approvalChain: requiredChain,
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: `Permitted: ${op.category} operation`,
+    requiresApproval: false,
+  };
 }
 
 /**
