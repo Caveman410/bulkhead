@@ -69,7 +69,7 @@ registerTool(codeExecuteTool);
 const result = await executeTool(
   'code_execute',
   { code: 'console.log(process.env.BULKHEAD_SECRET ?? "scrubbed")', language: 'javascript' },
-  { agent: 'backend', operation: 'query_database', requestId: 'req-1' },
+  { agent: 'backend', requestId: 'req-1', startedAt: Date.now() },
 );
 console.log(result.data); // { stdout: 'scrubbed\n', stderr: '', exitCode: 0 }
 ```
@@ -143,7 +143,7 @@ Import everything from `@bulkhead/agent-security` or pick individual modules:
 | `@bulkhead/agent-security/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge & budget checks |
 | `@bulkhead/agent-security/budget` | `src/core/budget_guard.ts` | Per-agent call-burst caps, hourly/daily USD spend limits, identical-call loop detector, and automatic compartment sealing on breach |
 | `@bulkhead/agent-security/mcp-proxy` | `src/core/mcp_proxy.ts` | Zero-code-change transparent JSON-RPC 2.0 MCP stdio proxy (`bulkhead-mcp-proxy` CLI + programmatic API) with policy globs, budget kill-switch, and scrubbed child env |
-| `@bulkhead/agent-security/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 10 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
+| `@bulkhead/agent-security/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 12 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
 | `@bulkhead/agent-security/plugins` | `src/plugins/plugin_registry.ts` | Dynamic plugin lifecycle, dependency/conflict resolution, before/after/error hooks, auto-disable on repeated errors |
 | `@bulkhead/agent-security/extensions` | `src/extensions/extension_manager.ts` | Versioned feature packs with config schema validation, dependency ordering, and automatic rollback on failed upgrades |
 | `@bulkhead/agent-security/agents` | `src/agents/index.ts` | Production `RESTAgent` (auth strategies, retry, cache, rate limit, batching) and `CodexAgent` (multi-provider LLM + static code analyzer) |
@@ -156,7 +156,7 @@ Put BULKHEAD in front of **any existing third-party MCP stdio server** (Postgres
 
 ```bash
 export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
-npx bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+npx -p @bulkhead/agent-security bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
 Example `policy.json`:

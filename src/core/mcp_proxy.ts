@@ -92,11 +92,40 @@ const NEVER_PASSTHROUGH_KEYS = new Set([
   'BULKHEAD_ADMIN_TOKEN',
 ]);
 
+/**
+ * Linear-time wildcard matcher supporting `*` across arbitrary characters including newlines.
+ * Avoids RegExp backtracking DoS and newline-bypass pitfalls (`.*` without `/s`).
+ */
 export function matchesToolPattern(toolName: string, pattern: string): boolean {
   if (pattern === '*') return true;
   if (!pattern.includes('*')) return toolName === pattern;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`).test(toolName);
+
+  let ti = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (ti < toolName.length) {
+    if (pi < pattern.length && pattern[pi] === toolName[ti]) {
+      ti++;
+      pi++;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi++;
+  }
+  return pi === pattern.length;
 }
 
 export function resolveMcpToolAction(toolName: string, policy: McpProxyPolicyConfig): McpRuleAction {
@@ -104,6 +133,19 @@ export function resolveMcpToolAction(toolName: string, policy: McpProxyPolicyCon
   if (policy.requireApproval?.some(p => matchesToolPattern(toolName, p))) return 'require_approval';
   if (policy.allow?.some(p => matchesToolPattern(toolName, p))) return 'allow';
   return policy.defaultAction;
+}
+
+export function resolveMcpToolCostUsd(toolName: string, toolCostsUsd?: Record<string, number>): number {
+  if (!toolCostsUsd) return 0;
+  if (Object.prototype.hasOwnProperty.call(toolCostsUsd, toolName)) {
+    return toolCostsUsd[toolName] ?? 0;
+  }
+  for (const [pattern, cost] of Object.entries(toolCostsUsd)) {
+    if (pattern !== '*' && pattern.includes('*') && matchesToolPattern(toolName, pattern)) {
+      return cost;
+    }
+  }
+  return toolCostsUsd['*'] ?? 0;
 }
 
 function buildJsonRpcMcpError(id: unknown, code: string, message: string): string {
@@ -121,6 +163,24 @@ function buildJsonRpcMcpError(id: unknown, code: string, message: string): strin
     },
   });
 }
+
+function buildJsonRpcProtocolError(id: unknown, rpcCode: number, bulkheadCode: string, message: string): string {
+  return JSON.stringify({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: {
+      code: rpcCode,
+      message: `[BULKHEAD:${bulkheadCode}] ${message}`,
+    },
+  });
+}
+
+const SEALED_BLOCKED_MCP_METHODS = new Set([
+  'resources/read',
+  'resources/subscribe',
+  'prompts/get',
+  'sampling/createMessage',
+]);
 
 async function emitAuditSafe(
   hook: McpProxyEngineOptions['onAudit'],
@@ -153,7 +213,6 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 
   const syncManifestOperation = (toolName: string): void => {
     const existing = getManifest(agent);
-    if (existing?.operations.some(o => o.name === toolName)) return;
     const base: AgentManifest = existing ?? {
       agent,
       escalationTarget: chain[0] ?? 'commander',
@@ -161,6 +220,24 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       maxViolationsBeforeSuspend: 5,
       operations: [],
     };
+    const existingOp = base.operations.find(o => o.name === toolName);
+    if (existingOp) {
+      // Keep default manifest metadata while honoring proxy-configured approvalChain overrides
+      const sameChain =
+        existingOp.requiresApproval &&
+        existingOp.approvalChain?.length === chain.length &&
+        existingOp.approvalChain.every((r, idx) => r === chain[idx]);
+      if (sameChain) return;
+      registerManifest({
+        ...base,
+        operations: base.operations.map(o =>
+          o.name === toolName
+            ? { ...o, requiresApproval: true, approvalChain: [...chain] }
+            : o
+        ),
+      });
+      return;
+    }
     registerManifest({
       ...base,
       operations: [
@@ -170,7 +247,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
           category: 'dangerous',
           description: `MCP proxy approval-gated tool: ${toolName}`,
           requiresApproval: true,
-          approvalChain: chain,
+          approvalChain: [...chain],
         },
       ],
     });
@@ -186,7 +263,25 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       let msg: Record<string, unknown>;
       try {
         const parsed = JSON.parse(trimmed);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        // Fail closed on JSON-RPC 2.0 batch arrays so callers cannot smuggle tools/call past policy checks
+        if (Array.isArray(parsed)) {
+          const reason = 'JSON-RPC 2.0 batch arrays are blocked by BULKHEAD proxy policy (send individual requests)';
+          await emitAuditSafe(onAudit, {
+            requestId: randomUUID(),
+            timestamp: Date.now(),
+            agent,
+            operation: '__jsonrpc_batch__',
+            outcome: 'blocked',
+            code: 'POLICY_DENIED',
+            reason,
+            durationMs: 0,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcProtocolError(null, -32600, 'BATCH_DENIED', reason),
+          };
+        }
+        if (!parsed || typeof parsed !== 'object') {
           return { action: 'forward', rawLine };
         }
         msg = parsed as Record<string, unknown>;
@@ -195,8 +290,28 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         return { action: 'forward', rawLine };
       }
 
-      // Only intercept JSON-RPC `tools/call` requests
+      // Enforce compartment seal on data-access MCP methods even outside tools/call
       if (msg.method !== 'tools/call') {
+        if (typeof msg.method === 'string' && SEALED_BLOCKED_MCP_METHODS.has(msg.method)) {
+          const idCheck = verifyAgent(agent);
+          if (!idCheck.valid) {
+            const reason = `Agent "${agent}" failed identity check for ${msg.method}: ${idCheck.reason}`;
+            await emitAuditSafe(onAudit, {
+              requestId: randomUUID(),
+              timestamp: Date.now(),
+              agent,
+              operation: msg.method,
+              outcome: 'blocked',
+              code: 'IDENTITY_INVALID',
+              reason,
+              durationMs: 0,
+            });
+            return {
+              action: 'respond',
+              responseLine: buildJsonRpcProtocolError(msg.id, -32001, 'IDENTITY_INVALID', reason),
+            };
+          }
+        }
         return { action: 'forward', rawLine };
       }
 
@@ -255,7 +370,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       }
 
       // 3. Budget & runaway-loop kill-switch check
-      const costUsd = policy.toolCostsUsd?.[toolName] ?? policy.toolCostsUsd?.['*'] ?? 0;
+      const costUsd = resolveMcpToolCostUsd(toolName, policy.toolCostsUsd);
       const budgetResult = recordAndCheckBudget(agent, toolName, costUsd, JSON.stringify(toolArgs));
       if (!budgetResult.allowed) {
         await emitAuditSafe(onAudit, {
@@ -399,6 +514,10 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
   const child = spawn(options.command, options.args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: buildProxyChildEnv(options.policy.passThroughEnv),
+  });
+
+  child.on('error', err => {
+    clientErr.write(`[BULKHEAD MCP Proxy] Failed to spawn "${options.command}": ${err.message}\n`);
   });
 
   // Forward downstream stderr transparently

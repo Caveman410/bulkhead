@@ -419,14 +419,28 @@ export const notifyTool: ToolDefinition<NotifyInput, { delivered: boolean; chann
         );
         return { delivered: true, channel: 'console' };
 
-      case 'webhook':
+      case 'webhook': {
         if (!input.webhookUrl) throw new Error('webhookUrl required for webhook channel');
-        await fetch(input.webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ level: input.level, message: input.message, agent: context.agent, data: input.data }),
-        });
+        if (!/^https?:\/\//i.test(input.webhookUrl)) {
+          throw new Error('webhookUrl must use http:// or https://');
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const res = await fetch(input.webhookUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ level: input.level, message: input.message, agent: context.agent, data: input.data }),
+            redirect: 'error',
+            signal: controller.signal,
+          });
+          await res.body?.cancel().catch(() => {});
+          if (!res.ok) throw new Error(`Webhook delivery failed with HTTP ${res.status}`);
+        } finally {
+          clearTimeout(timer);
+        }
         return { delivered: true, channel: 'webhook' };
+      }
 
       case 'log':
       default:
@@ -503,13 +517,18 @@ export const healthCheckTool: ToolDefinition<{ url: string; expectedStatus?: num
   maxRetries: 2,
   execute: async (input) => {
     const start = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
     try {
-      const response = await fetch(input.url, { method: 'GET' });
+      const response = await fetch(input.url, { method: 'GET', signal: controller.signal });
+      await response.body?.cancel().catch(() => {});
       const latency = Date.now() - start;
       const expectedStatus = input.expectedStatus ?? 200;
       return { healthy: response.status === expectedStatus, status: response.status, latencyMs: latency };
     } catch {
       return { healthy: false, status: 0, latencyMs: Date.now() - start };
+    } finally {
+      clearTimeout(timer);
     }
   },
 };

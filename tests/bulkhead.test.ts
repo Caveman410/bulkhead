@@ -1033,6 +1033,64 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
       proxy.stop();
     }
   });
+
+  it('blocks JSON-RPC 2.0 batch smuggling, prevents newline glob bypass, enforces glob toolCostsUsd, and blocks sealed resources/read', async () => {
+    const audits: Array<{ operation: string; outcome: string }> = [];
+    const engine = createMcpProxyEngine({
+      policy: {
+        agent: 'backend',
+        defaultAction: 'allow',
+        deny: ['drop_*'],
+        toolCostsUsd: { 'query_*': 2.0, '*': 0.1 },
+        budget: { maxSpendUsdPerHour: 3.0, autoSealOnBreach: true },
+      },
+      onAudit: ev => {
+        audits.push({ operation: ev.operation, outcome: ev.outcome });
+      },
+    });
+
+    // 1. JSON-RPC batch array smuggling must fail closed
+    const batchRes = await engine.handleClientLine(
+      JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'exec_shell', arguments: {} } }])
+    );
+    expect(batchRes.action).toBe('respond');
+    if (batchRes.action === 'respond') {
+      expect(batchRes.responseLine).toContain('[BULKHEAD:BATCH_DENIED]');
+    }
+    expect(audits.some(a => a.operation === '__jsonrpc_batch__' && a.outcome === 'blocked')).toBe(true);
+
+    // 2. Newline in tool name must still match deny glob `drop_*`
+    const newlineRes = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'drop_users\ninnocent', arguments: {} } })
+    );
+    expect(newlineRes.action).toBe('respond');
+    if (newlineRes.action === 'respond') {
+      expect(newlineRes.responseLine).toContain('[BULKHEAD:POLICY_DENIED]');
+    }
+
+    // 3. Glob toolCostsUsd (`query_*`: $2.00) must enforce $3.00 hourly cap on second call and seal agent
+    const q1 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'query_orders', arguments: { p: 1 } } })
+    );
+    expect(q1.action).toBe('forward');
+    const q2 = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'query_users', arguments: { p: 2 } } })
+    );
+    expect(q2.action).toBe('respond');
+    if (q2.action === 'respond') {
+      expect(q2.responseLine).toContain('SPEND_PER_HOUR');
+    }
+
+    // 4. Now that backend is sealed, even non-tools/call data access (`resources/read`) must be blocked
+    const sealedResource = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: 'file:///etc/passwd' } })
+    );
+    expect(sealedResource.action).toBe('respond');
+    if (sealedResource.action === 'respond') {
+      expect(sealedResource.responseLine).toContain('[BULKHEAD:IDENTITY_INVALID]');
+    }
+  });
 });
+
 
 
