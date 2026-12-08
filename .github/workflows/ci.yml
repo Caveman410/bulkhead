@@ -36,7 +36,7 @@ jobs:
       - name: Run functional & adversarial Vitest suite
         run: npm test
 
-      - name: Smoke-test all 10 compiled package.json subpath exports
+      - name: Smoke-test all 12 compiled package.json subpath exports
         env:
           BULKHEAD_SECRET: ci-smoke-test-secret-key-at-least-32-characters-long-0123456789
         run: |
@@ -49,6 +49,8 @@ jobs:
               '@bulkhead/agent-security/roles',
               '@bulkhead/agent-security/orchestrator',
               '@bulkhead/agent-security/guard',
+              '@bulkhead/agent-security/budget',
+              '@bulkhead/agent-security/mcp-proxy',
               '@bulkhead/agent-security/tools',
               '@bulkhead/agent-security/plugins',
               '@bulkhead/agent-security/extensions',
@@ -57,5 +59,5 @@ jobs:
               const mod = await import(p);
               assert.ok(Object.keys(mod).length > 0, 'Empty subpath: ' + p);
             }
-            console.log('All 10 subpath exports verified on Node ' + process.version);
+            console.log('All 12 subpath exports verified on Node ' + process.version);
           "

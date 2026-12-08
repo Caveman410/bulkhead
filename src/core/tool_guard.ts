@@ -19,6 +19,7 @@ import type { PermissionScope } from './agent_roles.js';
 import { hasPermission } from './agent_roles.js';
 import type { PolicyDecision } from './agent_manifest.js';
 import { enforcePolicy, executeApproved } from './agent_manifest.js';
+import { recordAndCheckBudget } from './budget_guard.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -26,6 +27,7 @@ export type GuardBlockCode =
   | 'IDENTITY_INVALID'
   | 'PERMISSION_DENIED'
   | 'POLICY_DENIED'
+  | 'BUDGET_EXCEEDED'
   | 'APPROVAL_REQUIRED'
   | 'APPROVAL_DENIED'
   | 'APPROVAL_REJECTED';
@@ -101,6 +103,8 @@ export interface AgentGuardOptions {
 export interface WrapOperationOptions {
   requiredPermissions?: PermissionScope[];
   approvedBy?: AgentId | AgentId[];
+  /** Optional estimated USD cost per invocation fed into `recordAndCheckBudget()`. */
+  estimatedCostUsd?: number;
 }
 
 export interface McpToolResponse {
@@ -209,6 +213,38 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             message: reason,
           });
         }
+      }
+
+      // 2b. Budget & runaway-loop kill-switch check (when configured for agent)
+      const budgetResult = recordAndCheckBudget(
+        agent,
+        operation,
+        wrapOpts.estimatedCostUsd ?? 0,
+        (() => {
+          try {
+            return JSON.stringify(args);
+          } catch {
+            return '';
+          }
+        })()
+      );
+      if (!budgetResult.allowed) {
+        await emitAudit(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation,
+          outcome: 'blocked',
+          code: 'BUDGET_EXCEEDED',
+          reason: budgetResult.reason,
+          durationMs: Date.now() - start,
+        });
+        throw new BulkheadBlockedError({
+          code: 'BUDGET_EXCEEDED',
+          agent,
+          operation,
+          message: budgetResult.reason,
+        });
       }
 
       // 3. Policy enforcement

@@ -1,0 +1,443 @@
+/**
+ * BULKHEAD Transparent MCP Stdio Proxy
+ *
+ * Sits transparently between any MCP client (Claude Desktop, Cursor, Claude Code,
+ * Codex CLI, custom agents) and ANY third-party MCP stdio server without modifying
+ * the downstream server's source code.
+ *
+ * Interception flow for every JSON-RPC 2.0 `tools/call` message:
+ *  1. Verify agent HMAC identity & active (non-sealed) state
+ *  2. Match tool name against declarative policy rules (`deny` > `requireApproval` > `allow` > `defaultAction`)
+ *  3. Check runaway loop & spend budget guard (`recordAndCheckBudget`) — auto-seals on breach
+ *  4. For `require_approval`, invoke optional async `onApprovalRequired` hook
+ *     (e.g., BULKHEAD Pro Control Deck + Slack/Discord) and verify full independent chain
+ *  5. Return compliant MCP JSON-RPC error payload on block; forward to downstream only if permitted
+ *  6. Spawn downstream MCP server with scrubbed environment (`BULKHEAD_SECRET` never leaked)
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import type { Readable, Writable } from 'node:stream';
+import type { AgentId } from './agent_identity.js';
+import { getAgent, initializeAgent, verifyAgent } from './agent_identity.js';
+import type { AgentManifest } from './agent_manifest.js';
+import { executeApproved, getManifest, registerManifest } from './agent_manifest.js';
+import type { AgentBudgetPolicy } from './budget_guard.js';
+import { recordAndCheckBudget, setAgentBudget } from './budget_guard.js';
+import type { ApprovalRequestContext, ApprovalResolution, GuardAuditEvent } from './tool_guard.js';
+import { buildScrubbedEnv } from '../tools/builtin_tools.js';
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export type McpRuleAction = 'allow' | 'deny' | 'require_approval';
+
+export interface McpProxyPolicyConfig {
+  /** BULKHEAD agent compartment ID represented by this MCP client session. */
+  agent: AgentId;
+  /** Action applied to tools that do not match an explicit list. */
+  defaultAction: McpRuleAction;
+  /** Required independent approvers for tools matching `requireApproval` or `defaultAction: 'require_approval'`. */
+  approvalChain?: AgentId[];
+  /** Exact tool names or `*` glob patterns explicitly permitted (e.g. `read_*`, `list_*`). */
+  allow?: string[];
+  /** Exact tool names or `*` glob patterns requiring approval before execution. */
+  requireApproval?: string[];
+  /** Exact tool names or `*` glob patterns hard-denied (highest precedence). */
+  deny?: string[];
+  /** Optional estimated USD cost per tool name (or `*` default) fed to budget guard. */
+  toolCostsUsd?: Record<string, number>;
+  /** Optional call-burst, spend-cap, and runaway loop kill-switch policy. */
+  budget?: AgentBudgetPolicy;
+  /**
+   * Explicit environment variable names to pass through to the downstream MCP
+   * server (e.g., `["DATABASE_URL"]`). `BULKHEAD_SECRET`, `BULKHEAD_APPROVAL_SECRET`,
+   * and `BULKHEAD_ADMIN_TOKEN` are ALWAYS stripped even if listed.
+   */
+  passThroughEnv?: string[];
+}
+
+export interface McpProxyEngineOptions {
+  policy: McpProxyPolicyConfig;
+  onApprovalRequired?: (context: ApprovalRequestContext) => Promise<ApprovalResolution>;
+  onAudit?: (event: GuardAuditEvent) => void | Promise<void>;
+}
+
+export type ProxyInterceptResult =
+  | { action: 'forward'; rawLine: string }
+  | { action: 'respond'; responseLine: string };
+
+export interface McpProxyEngine {
+  handleClientLine(rawLine: string): Promise<ProxyInterceptResult>;
+}
+
+export interface SpawnMcpProxyOptions extends McpProxyEngineOptions {
+  command: string;
+  args: string[];
+  stdin?: Readable;
+  stdout?: Writable;
+  stderr?: Writable;
+}
+
+export interface SpawnedMcpProxy {
+  child: ChildProcess;
+  stop(): void;
+}
+
+// ─── Pattern Matching ─────────────────────────────────────────────────────────
+
+const NEVER_PASSTHROUGH_KEYS = new Set([
+  'BULKHEAD_SECRET',
+  'BULKHEAD_APPROVAL_SECRET',
+  'BULKHEAD_ADMIN_TOKEN',
+]);
+
+export function matchesToolPattern(toolName: string, pattern: string): boolean {
+  if (pattern === '*') return true;
+  if (!pattern.includes('*')) return toolName === pattern;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(toolName);
+}
+
+export function resolveMcpToolAction(toolName: string, policy: McpProxyPolicyConfig): McpRuleAction {
+  if (policy.deny?.some(p => matchesToolPattern(toolName, p))) return 'deny';
+  if (policy.requireApproval?.some(p => matchesToolPattern(toolName, p))) return 'require_approval';
+  if (policy.allow?.some(p => matchesToolPattern(toolName, p))) return 'allow';
+  return policy.defaultAction;
+}
+
+function buildJsonRpcMcpError(id: unknown, code: string, message: string): string {
+  return JSON.stringify({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    result: {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: `[BULKHEAD:${code}] ${message}`,
+        },
+      ],
+    },
+  });
+}
+
+async function emitAuditSafe(
+  hook: McpProxyEngineOptions['onAudit'],
+  event: GuardAuditEvent
+): Promise<void> {
+  if (!hook) return;
+  try {
+    await hook(event);
+  } catch {
+    // Audit observers must never suppress security enforcement
+  }
+}
+
+// ─── Proxy Interception Engine ────────────────────────────────────────────────
+
+export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEngine {
+  const { policy, onApprovalRequired, onAudit } = options;
+  const agent = policy.agent;
+  const chain = policy.approvalChain?.length ? [...policy.approvalChain] : ['commander'];
+
+  // Apply configured budget policy immediately
+  if (policy.budget) {
+    setAgentBudget(agent, policy.budget);
+  }
+
+  // Ensure agent has an active identity & manifest synced with approval rules so `executeApproved` works cleanly
+  if (!getAgent(agent)) {
+    initializeAgent(agent, { source: 'mcp-proxy' });
+  }
+
+  const syncManifestOperation = (toolName: string): void => {
+    const existing = getManifest(agent);
+    if (existing?.operations.some(o => o.name === toolName)) return;
+    const base: AgentManifest = existing ?? {
+      agent,
+      escalationTarget: chain[0] ?? 'commander',
+      escalationStrategy: 'deny',
+      maxViolationsBeforeSuspend: 5,
+      operations: [],
+    };
+    registerManifest({
+      ...base,
+      operations: [
+        ...base.operations,
+        {
+          name: toolName,
+          category: 'dangerous',
+          description: `MCP proxy approval-gated tool: ${toolName}`,
+          requiresApproval: true,
+          approvalChain: chain,
+        },
+      ],
+    });
+  };
+
+  return {
+    async handleClientLine(rawLine: string): Promise<ProxyInterceptResult> {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        return { action: 'forward', rawLine };
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { action: 'forward', rawLine };
+        }
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        // Malformed line — pass through to downstream JSON-RPC error handler
+        return { action: 'forward', rawLine };
+      }
+
+      // Only intercept JSON-RPC `tools/call` requests
+      if (msg.method !== 'tools/call') {
+        return { action: 'forward', rawLine };
+      }
+
+      const start = Date.now();
+      const requestId = randomUUID();
+      const rpcId = msg.id;
+      const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<string, unknown>;
+      const toolName = typeof params.name === 'string' ? params.name : '';
+      const toolArgs = params.arguments ?? {};
+
+      if (!toolName) {
+        return {
+          action: 'respond',
+          responseLine: buildJsonRpcMcpError(rpcId, 'POLICY_DENIED', 'Missing MCP tool name in tools/call'),
+        };
+      }
+
+      // 1. Verify active, unsealed cryptographic identity
+      const idCheck = verifyAgent(agent);
+      if (!idCheck.valid) {
+        const reason = `Agent "${agent}" failed identity check: ${idCheck.reason}`;
+        await emitAuditSafe(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation: toolName,
+          outcome: 'blocked',
+          code: 'IDENTITY_INVALID',
+          reason,
+          durationMs: Date.now() - start,
+        });
+        return {
+          action: 'respond',
+          responseLine: buildJsonRpcMcpError(rpcId, 'IDENTITY_INVALID', reason),
+        };
+      }
+
+      // 2. Declarative proxy rule check (`deny` > `requireApproval` > `allow` > `defaultAction`)
+      const ruleAction = resolveMcpToolAction(toolName, policy);
+      if (ruleAction === 'deny') {
+        const reason = `MCP tool "${toolName}" is denied by BULKHEAD proxy policy for "${agent}"`;
+        await emitAuditSafe(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation: toolName,
+          outcome: 'blocked',
+          code: 'POLICY_DENIED',
+          reason,
+          durationMs: Date.now() - start,
+        });
+        return {
+          action: 'respond',
+          responseLine: buildJsonRpcMcpError(rpcId, 'POLICY_DENIED', reason),
+        };
+      }
+
+      // 3. Budget & runaway-loop kill-switch check
+      const costUsd = policy.toolCostsUsd?.[toolName] ?? policy.toolCostsUsd?.['*'] ?? 0;
+      const budgetResult = recordAndCheckBudget(agent, toolName, costUsd, JSON.stringify(toolArgs));
+      if (!budgetResult.allowed) {
+        await emitAuditSafe(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation: toolName,
+          outcome: 'blocked',
+          code: 'POLICY_DENIED',
+          reason: budgetResult.reason,
+          durationMs: Date.now() - start,
+        });
+        return {
+          action: 'respond',
+          responseLine: buildJsonRpcMcpError(
+            rpcId,
+            budgetResult.breachType ?? 'BUDGET_EXCEEDED',
+            budgetResult.reason
+          ),
+        };
+      }
+
+      // 4. Approval gate if required
+      let usedApprovers: AgentId[] | undefined;
+      if (ruleAction === 'require_approval') {
+        syncManifestOperation(toolName);
+
+        if (!onApprovalRequired) {
+          const reason = `MCP tool "${toolName}" requires independent approval from [${chain.join(' -> ')}]`;
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'blocked',
+            code: 'APPROVAL_REQUIRED',
+            reason,
+            durationMs: Date.now() - start,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcMcpError(rpcId, 'APPROVAL_REQUIRED', reason),
+          };
+        }
+
+        const resolution = await onApprovalRequired({
+          requestId,
+          agent,
+          operation: toolName,
+          args: [toolArgs],
+          approvalChain: chain,
+          decision: {
+            allowed: false,
+            requiresApproval: true,
+            approvalChain: chain,
+            reason: `MCP proxy requires approval from [${chain.join(' -> ')}] for "${toolName}"`,
+          },
+        });
+
+        if (!resolution.approved || !resolution.approvers) {
+          const reason = resolution.reason ?? `Approval denied for MCP tool "${toolName}"`;
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'blocked',
+            code: 'APPROVAL_DENIED',
+            reason,
+            durationMs: Date.now() - start,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcMcpError(rpcId, 'APPROVAL_DENIED', reason),
+          };
+        }
+
+        const verified = executeApproved(agent, toolName, resolution.approvers);
+        if (!verified.allowed) {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'blocked',
+            code: 'APPROVAL_REJECTED',
+            reason: verified.reason,
+            approvers: Array.isArray(resolution.approvers) ? resolution.approvers : [resolution.approvers],
+            durationMs: Date.now() - start,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcMcpError(rpcId, 'APPROVAL_REJECTED', verified.reason),
+          };
+        }
+
+        usedApprovers = Array.isArray(resolution.approvers)
+          ? [...resolution.approvers]
+          : [resolution.approvers];
+      }
+
+      // 5. Allowed — audit and forward unchanged JSON-RPC line to downstream MCP server
+      await emitAuditSafe(onAudit, {
+        requestId,
+        timestamp: Date.now(),
+        agent,
+        operation: toolName,
+        outcome: 'allowed',
+        reason: usedApprovers
+          ? `MCP tool forwarded with approval from [${usedApprovers.join(', ')}]`
+          : `MCP tool permitted by BULKHEAD proxy policy`,
+        approvers: usedApprovers,
+        durationMs: Date.now() - start,
+      });
+
+      return { action: 'forward', rawLine };
+    },
+  };
+}
+
+// ─── Transparent Stdio Process Wrapper ────────────────────────────────────────
+
+export function buildProxyChildEnv(passThroughKeys: string[] = []): NodeJS.ProcessEnv {
+  const env = buildScrubbedEnv();
+  for (const key of passThroughKeys) {
+    if (NEVER_PASSTHROUGH_KEYS.has(key)) continue;
+    const val = process.env[key];
+    if (val !== undefined) {
+      env[key] = val;
+    }
+  }
+  return env;
+}
+
+export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpProxy {
+  const clientIn = options.stdin ?? process.stdin;
+  const clientOut = options.stdout ?? process.stdout;
+  const clientErr = options.stderr ?? process.stderr;
+
+  const engine = createMcpProxyEngine(options);
+  const child = spawn(options.command, options.args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: buildProxyChildEnv(options.policy.passThroughEnv),
+  });
+
+  // Forward downstream stderr transparently
+  child.stderr?.pipe(clientErr);
+
+  // Forward downstream JSON-RPC responses transparently back to client stdout
+  const downRl = createInterface({ input: child.stdout! });
+  downRl.on('line', line => {
+    clientOut.write(line + '\n');
+  });
+
+  // Intercept client JSON-RPC messages before forwarding to downstream stdin
+  const upRl = createInterface({ input: clientIn });
+  upRl.on('line', line => {
+    void engine
+      .handleClientLine(line)
+      .then(result => {
+        if (result.action === 'respond') {
+          clientOut.write(result.responseLine + '\n');
+        } else if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.write(result.rawLine + '\n');
+        }
+      })
+      .catch(err => {
+        clientErr.write(`[BULKHEAD MCP Proxy] Intercept error: ${err instanceof Error ? err.message : String(err)}\n`);
+      });
+  });
+
+  upRl.on('close', () => {
+    child.stdin?.end();
+  });
+
+  const stop = (): void => {
+    upRl.close();
+    downRl.close();
+    if (!child.killed) {
+      child.kill('SIGTERM');
+    }
+  };
+
+  return { child, stop };
+}

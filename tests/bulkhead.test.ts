@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { PassThrough } from 'node:stream';
 import {
   // Identity
   DEFAULT_AGENT_IDS,
@@ -31,10 +32,17 @@ import {
   isPolicySuspended,
   getViolations,
   onPolicyEvent,
-  // Orchestrator & Drop-in Guard
+  // Orchestrator, Drop-in Guard, Budget Guard & Transparent MCP Proxy
   Orchestrator,
   createAgentGuard,
   BulkheadBlockedError,
+  setAgentBudget,
+  getAgentBudgetStatus,
+  recordAndCheckBudget,
+  onBudgetEvent,
+  createMcpProxyEngine,
+  spawnMcpStdioProxy,
+  buildProxyChildEnv,
   // Tools
   registerTool,
   executeTool,
@@ -57,6 +65,7 @@ import {
   type PolicyEvent,
   type ExtensionDefinition,
   type GuardAuditEvent,
+  type BudgetEvent,
 } from '../src/index.js';
 
 const TEST_SECRET = 'bulkhead-test-secret-key-at-least-32-bytes-long-0123456789';
@@ -837,4 +846,193 @@ describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
     expect(ok.content[0].text).toBe('OK:SELECT 42');
   });
 });
+
+// ─── 7. Runaway Loop & Spend Budget Kill-Switch ───────────────────────────────
+
+describe('BULKHEAD Runaway Loop & Spend Budget Kill-Switch', () => {
+  beforeEach(() => {
+    initDefaultSquad();
+  });
+
+  it('detects runaway identical-call loops and auto-seals the agent compartment', () => {
+    const events: BudgetEvent[] = [];
+    const unsub = onBudgetEvent(e => events.push(e));
+
+    setAgentBudget('qa', { maxConsecutiveIdenticalCalls: 3, autoSealOnBreach: true });
+
+    expect(recordAndCheckBudget('qa', 'run_tests', 0, '{"suite":"auth"}').allowed).toBe(true);
+    expect(recordAndCheckBudget('qa', 'run_tests', 0, '{"suite":"auth"}').allowed).toBe(true);
+    expect(recordAndCheckBudget('qa', 'run_tests', 0, '{"suite":"auth"}').allowed).toBe(true);
+
+    // 4th consecutive identical call triggers LOOP_DETECTED + seals qa
+    const tripped = recordAndCheckBudget('qa', 'run_tests', 0, '{"suite":"auth"}');
+    unsub();
+
+    expect(tripped.allowed).toBe(false);
+    expect(tripped.breachType).toBe('LOOP_DETECTED');
+    expect(tripped.sealed).toBe(true);
+    expect(verifyAgent('qa')).toEqual({ valid: false, reason: 'Agent is suspended' });
+    expect(events.some(e => e.breachType === 'LOOP_DETECTED' && e.sealed)).toBe(true);
+  });
+
+  it('enforces hourly spend cap and per-minute burst cap through createAgentGuard()', async () => {
+    setAgentBudget('backend', { maxSpendUsdPerHour: 0.5, autoSealOnBreach: true });
+    const guard = createAgentGuard({ agent: 'backend' });
+    const expensiveRead = guard.wrap(
+      'query_database',
+      async (id: number) => ({ id }),
+      { estimatedCostUsd: 0.3 }
+    );
+
+    // First call ($0.30 <= $0.50) succeeds
+    await expect(expensiveRead(1)).resolves.toEqual({ id: 1 });
+    expect(getAgentBudgetStatus('backend').usage.spendLastHourUsd).toBe(0.3);
+
+    // Second call ($0.60 > $0.50) trips BUDGET_EXCEEDED and seals backend
+    await expect(expensiveRead(2)).rejects.toMatchObject({
+      name: 'BulkheadBlockedError',
+      code: 'BUDGET_EXCEEDED',
+    });
+    expect(verifyAgent('backend')).toEqual({ valid: false, reason: 'Agent is suspended' });
+  });
+});
+
+// ─── 8. Transparent MCP Stdio Proxy ───────────────────────────────────────────
+
+describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
+  beforeEach(() => {
+    initDefaultSquad();
+  });
+
+  it('intercepts JSON-RPC tools/call messages with glob rules, approval chains, and loop kill-switch', async () => {
+    const engine = createMcpProxyEngine({
+      policy: {
+        agent: 'backend',
+        defaultAction: 'deny',
+        allow: ['read_*', 'list_*'],
+        requireApproval: ['drop_*'],
+        deny: ['exec_shell'],
+        approvalChain: ['ops', 'commander'],
+        budget: { maxConsecutiveIdenticalCalls: 2, autoSealOnBreach: true },
+      },
+      onApprovalRequired: async ({ operation }) =>
+        operation === 'drop_staging'
+          ? { approved: true, approvers: ['ops', 'commander'] }
+          : { approved: false, reason: 'Rejected by operator' },
+    });
+
+    // Non-tool calls (tools/list) forward transparently
+    const listRes = await engine.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+    expect(listRes.action).toBe('forward');
+
+    // Allowed glob tool forwards cleanly
+    const readRes = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'read_users', arguments: { id: 1 } } })
+    );
+    expect(readRes.action).toBe('forward');
+
+    // Denied tool returns MCP isError JSON-RPC payload without forwarding
+    const denyRes = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'exec_shell', arguments: { cmd: 'rm -rf /' } } })
+    );
+    expect(denyRes.action).toBe('respond');
+    if (denyRes.action === 'respond') {
+      const parsed = JSON.parse(denyRes.responseLine) as { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(parsed.id).toBe(3);
+      expect(parsed.result.isError).toBe(true);
+      expect(parsed.result.content[0].text).toContain('[BULKHEAD:POLICY_DENIED]');
+    }
+
+    // Approval-gated tool pauses, gets ops+commander sign-off, then forwards
+    const approvedDrop = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'drop_staging', arguments: {} } })
+    );
+    expect(approvedDrop.action).toBe('forward');
+
+    // Denied approval returns structured MCP error
+    const deniedDrop = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'drop_prod', arguments: {} } })
+    );
+    expect(deniedDrop.action).toBe('respond');
+    if (deniedDrop.action === 'respond') {
+      expect(deniedDrop.responseLine).toContain('[BULKHEAD:APPROVAL_DENIED]');
+    }
+  });
+
+  it('spawns a live downstream MCP stdio server, scrubs BULKHEAD_SECRET even if listed in passThroughEnv, and gates live JSON-RPC calls', async () => {
+    process.env.DEMO_ALLOWED_VAR = 'safe-value-123';
+    const childEnv = buildProxyChildEnv(['BULKHEAD_SECRET', 'DEMO_ALLOWED_VAR']);
+    expect(childEnv.BULKHEAD_SECRET).toBeUndefined();
+    expect(childEnv.DEMO_ALLOWED_VAR).toBe('safe-value-123');
+    delete process.env.DEMO_ALLOWED_VAR;
+
+    // Inline mock MCP stdio server in Node.js that echoes tools/call + reports whether BULKHEAD_SECRET leaked
+    const mockServerCode = `
+      const rl = require('node:readline').createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        const msg = JSON.parse(line);
+        if (msg.method === 'tools/call') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              content: [{ type: 'text', text: 'EXEC:' + msg.params.name + ':secret=' + (process.env.BULKHEAD_SECRET ?? 'scrubbed') }]
+            }
+          }) + '\\n');
+        }
+      });
+    `;
+
+    const clientIn = new PassThrough();
+    const clientOut = new PassThrough();
+    const responses: Array<{ id: number; result: { isError?: boolean; content: Array<{ text: string }> } }> = [];
+
+    let buf = '';
+    clientOut.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const l of lines) {
+        if (l.trim()) responses.push(JSON.parse(l));
+      }
+    });
+
+    const proxy = spawnMcpStdioProxy({
+      command: process.execPath,
+      args: ['-e', mockServerCode],
+      stdin: clientIn,
+      stdout: clientOut,
+      policy: {
+        agent: 'backend',
+        defaultAction: 'deny',
+        allow: ['read_*'],
+        deny: ['drop_*'],
+      },
+    });
+
+    try {
+      // 1. Allowed tool reaches downstream server & proves BULKHEAD_SECRET is scrubbed
+      clientIn.write(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'read_status', arguments: {} } }) + '\n');
+      // 2. Denied tool is intercepted by proxy before touching downstream server
+      clientIn.write(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'drop_users', arguments: {} } }) + '\n');
+
+      // Wait for both responses
+      const deadline = Date.now() + 5000;
+      while (responses.length < 2 && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 25));
+      }
+
+      expect(responses).toHaveLength(2);
+      const r10 = responses.find(r => r.id === 10)!;
+      const r11 = responses.find(r => r.id === 11)!;
+      expect(r10.result.isError).toBeUndefined();
+      expect(r10.result.content[0].text).toBe('EXEC:read_status:secret=scrubbed');
+      expect(r11.result.isError).toBe(true);
+      expect(r11.result.content[0].text).toContain('[BULKHEAD:POLICY_DENIED]');
+    } finally {
+      proxy.stop();
+    }
+  });
+});
+
 

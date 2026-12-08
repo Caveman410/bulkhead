@@ -140,11 +140,47 @@ Import everything from `@bulkhead/agent-security` or pick individual modules:
 | `@bulkhead/agent-security/manifest` | `src/core/agent_manifest.ts` | Capability manifests, multi-step independent approval chains, conflict-of-interest checks, cooldowns, hourly rate limits, authorized overrides, real auto-suspension |
 | `@bulkhead/agent-security/roles` | `src/core/agent_roles.ts` | Hierarchical RBAC, downward-only delegation, rank-checked temporary grants, skill routing, workload tracking |
 | `@bulkhead/agent-security/orchestrator` | `src/core/orchestrator.ts` | Sequential/parallel/pipeline/race/conditional workflows, explicit `task.approvedBy`, circuit breakers, mutually verified messaging, trace spans, checkpoints |
-| `@bulkhead/agent-security/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge |
+| `@bulkhead/agent-security/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge & budget checks |
+| `@bulkhead/agent-security/budget` | `src/core/budget_guard.ts` | Per-agent call-burst caps, hourly/daily USD spend limits, identical-call loop detector, and automatic compartment sealing on breach |
+| `@bulkhead/agent-security/mcp-proxy` | `src/core/mcp_proxy.ts` | Zero-code-change transparent JSON-RPC 2.0 MCP stdio proxy (`bulkhead-mcp-proxy` CLI + programmatic API) with policy globs, budget kill-switch, and scrubbed child env |
 | `@bulkhead/agent-security/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 10 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
 | `@bulkhead/agent-security/plugins` | `src/plugins/plugin_registry.ts` | Dynamic plugin lifecycle, dependency/conflict resolution, before/after/error hooks, auto-disable on repeated errors |
 | `@bulkhead/agent-security/extensions` | `src/extensions/extension_manager.ts` | Versioned feature packs with config schema validation, dependency ordering, and automatic rollback on failed upgrades |
 | `@bulkhead/agent-security/agents` | `src/agents/index.ts` | Production `RESTAgent` (auth strategies, retry, cache, rate limit, batching) and `CodexAgent` (multi-provider LLM + static code analyzer) |
+
+---
+
+## Transparent MCP Proxy — Zero Code Changes to Third-Party MCP Servers
+
+Put BULKHEAD in front of **any existing third-party MCP stdio server** (Postgres MCP, Stripe MCP, GitHub MCP inside Claude Desktop, Cursor, Claude Code, or Codex CLI) without touching the server's code:
+
+```bash
+export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+npx bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+```
+
+Example `policy.json`:
+
+```json
+{
+  "agent": "backend",
+  "defaultAction": "deny",
+  "allow": ["read_*", "list_*", "query_*"],
+  "requireApproval": ["delete_*", "drop_*", "refund_*"],
+  "deny": ["exec_shell"],
+  "approvalChain": ["ops", "commander"],
+  "toolCostsUsd": { "*": 0.01, "query_*": 0.005 },
+  "budget": {
+    "maxCallsPerMinute": 30,
+    "maxSpendUsdPerHour": 5.0,
+    "maxConsecutiveIdenticalCalls": 4,
+    "autoSealOnBreach": true
+  },
+  "passThroughEnv": ["DATABASE_URL"]
+}
+```
+
+Every `tools/call` JSON-RPC request is intercepted before reaching the downstream MCP server; `BULKHEAD_SECRET` is always stripped from the child process environment; and runaway loops or spend breaches automatically seal the agent compartment.
 
 ---
 
@@ -153,9 +189,15 @@ Import everything from `@bulkhead/agent-security` or pick individual modules:
 Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK `execute` callback without rewriting your agent stack:
 
 ```ts
-import { initializeAgent, createAgentGuard } from '@bulkhead/agent-security';
+import { initializeAgent, setAgentBudget, createAgentGuard } from '@bulkhead/agent-security';
 
 initializeAgent('backend');
+setAgentBudget('backend', {
+  maxCallsPerMinute: 30,
+  maxSpendUsdPerHour: 10,
+  maxConsecutiveIdenticalCalls: 4,
+  autoSealOnBreach: true,
+});
 
 const guard = createAgentGuard({
   agent: 'backend',
@@ -178,24 +220,41 @@ For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return 
 
 ---
 
+## OWASP Top 10 for Agentic Applications (2026) — Honest Coverage Matrix
+
+| OWASP ID | Risk | BULKHEAD Coverage | Mechanism / Honest Boundary |
+|---|---|---|---|
+| **ASI01** | Agent Goal Hijack | **Blast-Radius Containment** | Cannot stop prompt injection inside the LLM, but blocks hijacked plans from invoking out-of-manifest or unapproved destructive actions in code. |
+| **ASI02** | Tool Misuse & Exploitation | **Enforced in Code** | Capability manifests, three-gate `executeTool()`, schema validation, transparent MCP stdio proxy, and per-agent budget/loop caps. |
+| **ASI03** | Identity & Privilege Abuse | **Enforced in Code** | Constant-time HMAC-SHA256 identity (`timingSafeEqual`), TTL key rotation, `structuredClone` isolation, downward-only RBAC, rank-checked grants & overrides. |
+| **ASI04** | Agentic Supply Chain Vulnerabilities | **Partial** | Zero third-party runtime deps eliminates transitive npm risk; transparent MCP proxy gates untrusted third-party MCP servers; versioned extension rollback. (Does not perform SBOM attestation.) |
+| **ASI05** | Unexpected Code Execution (RCE) | **Partial (See Non-Goals)** | `code_execute` & local CLI avoid shell interpolation (`execFileSync`) and scrub secrets via `buildScrubbedEnv()`, **but require OS/container sandboxing for untrusted code.** |
+| **ASI06** | Memory & Context Poisoning | **Out of Scope (App Layer)** | Vector/memory validation lives in your app; BULKHEAD still bounds downstream tool execution even if memory is tainted. |
+| **ASI07** | Insecure Inter-Agent Communication | **Enforced in Code** | `Orchestrator.sendMessage()` enforces `verifyMutual()` cryptographic verification on both sender and recipient before delivery. |
+| **ASI08** | Cascading Failures | **Enforced in Code** | Per-agent circuit breakers, call-burst & spend kill-switches, and cross-layer auto-suspension sealing compromised compartments. |
+| **ASI09** | Human-Agent Trust Exploitation | **Enforced in Code** | Multi-step independent approval chains (`executeApproved`), hard self-approval block, no silent orchestrator auto-approval, and HMAC-signed 1-click Slack/Discord approvals in BULKHEAD Pro. |
+| **ASI10** | Rogue Agents | **Enforced in Code** | Automatic compartment suspension on repeated out-of-manifest probes or budget/loop breaches (+ restart-safe SQLite sealing & 1-click kill-switch in BULKHEAD Pro). |
+
+---
+
 ## Containment Guarantees
 
 1. **No Self-Approval & Full Chain Verification** — `executeApproved()` rejects any requester attempting to approve its own operation, checks `detectConflictOfInterest()` across approvers, verifies every approver's active HMAC identity, requires *every* approver listed in `approvalChain`, and enforces cooldowns and hourly rate limits even on approved executions.
-2. **Real Auto-Suspension Seals the Compartment** — Out-of-manifest attempts always log a `PolicyViolation` (even under `delegate` escalation). Reaching `maxViolationsBeforeSuspend` marks the agent policy-suspended **and** calls `suspendAgent()` in the identity layer, blocking all subsequent `enforcePolicy()`, `executeApproved()`, `executeTool()`, `createAgentGuard()`, and `verifyMutual()` calls until explicitly cleared and resumed.
+2. **Real Auto-Suspension & Runaway Budget Kill-Switch** — Out-of-manifest probes always log a `PolicyViolation` (even under `delegate` escalation), and `recordAndCheckBudget()` detects identical-call loops, call bursts, and spend caps. Tripping either threshold seals the agent across policy, identity, tools, and MCP proxy traffic until explicitly cleared and resumed.
 3. **Authorized Overrides Only** — `grantOverride()` verifies the granter's active identity and requires either `admin` permission or `(granter !== target && hasPermission(granter, 'approve') && granterLevel > targetLevel)`. Unauthorized callers throw and record a violation.
 4. **No Silent Orchestrator Auto-Approval** — `Orchestrator` never auto-approves restricted operations using `workflow.initiatedBy`; callers must explicitly pass `task.approvedBy`.
 5. **Three-Gate Tool Execution** — `executeTool()` enforces `verifyAgent()`, `hasPermission()` for every `requiredPermissions` entry, and `validateInput()` before invoking any tool.
-6. **Secret Scrubbing & Fail-Closed DB Tools** — Subprocess execution (`codeExecuteTool` and `CodexAgent`'s local CLI provider) uses `execFileSync` (no shell interpolation) with `buildScrubbedEnv()` stripping `BULKHEAD_SECRET` and common secret/token/password/API-key variables. `databaseQueryTool` and `databaseMutateTool` fail closed until a real `DatabaseAdapter` is injected via `setDatabaseAdapter()`.
+6. **Secret Scrubbing & Fail-Closed DB Tools** — Subprocess execution (`codeExecuteTool`, `CodexAgent`, and `spawnMcpStdioProxy`) avoids shell interpolation and strips `BULKHEAD_SECRET` and common secret/token/password/API-key variables. `databaseQueryTool` and `databaseMutateTool` fail closed until a real `DatabaseAdapter` is injected via `setDatabaseAdapter()`.
 
 ---
 
 ## Security Scope & Non-Goals
 
-BULKHEAD is an **in-process TypeScript security and containment library**, not an OS kernel or hardware sandbox:
+BULKHEAD is an **in-process TypeScript security and containment library** (plus a stdio MCP proxy), not an OS kernel or hardware sandbox:
 
 - **In-process trust boundary:** Because state lives in Node.js memory, callers running arbitrary untrusted code in the same V8 isolate could bypass in-process guards unless isolated in a separate worker, container, or VM.
 - **Subprocess execution (`code_execute`):** Scrubs sensitive environment variables, avoids shell interpolation, and enforces timeouts and buffer caps, **but is not an OS/container sandbox** — it does not restrict filesystem or network syscalls. Pair with containers, gVisor, Firecracker, or nsjail when executing untrusted code.
-- **Persistence:** Identity registries, policy state, rate limits, and audit logs are in-memory by default in the MIT core.
+- **Persistence:** Identity registries, policy state, budgets, rate limits, and audit logs are in-memory by default in the MIT core.
 
 ---
 
@@ -204,9 +263,9 @@ BULKHEAD is an **in-process TypeScript security and containment library**, not a
 The core `@bulkhead/agent-security` library is 100% free and MIT-licensed forever. If you want a ready-to-deploy self-hosted production starter kit on top of BULKHEAD, **BULKHEAD Pro Starter Kit** adds:
 
 - **Self-Hosted Control Deck UI** — live fleet status, 1-click **Seal Compartment** kill-switch, and 1-click **Approve / Deny** queue streamed via SSE
-- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls mid-flight and resume via HMAC-signed one-time action links
+- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls & **transparent MCP proxy calls** mid-flight and resume via HMAC-signed one-time action links
 - **Persistent SQLite Audit & Containment Store** — survives restarts, re-seals suspended agents on boot, and exports JSON/CSV compliance trails
-- **Copy-Paste MCP & AI SDK Examples + Docker Deployment**
+- **Copy-Paste MCP Proxy, MCP SDK & AI SDK Examples + Docker Deployment**
 
 ---
 
