@@ -1,0 +1,93 @@
+{
+  "name": "@bulkhead/agent-security",
+  "version": "1.0.0",
+  "description": "BULKHEAD — Compartmentalized security, cryptographic identity, RBAC, and fail-closed containment for autonomous TypeScript AI agents.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./identity": {
+      "types": "./dist/core/agent_identity.d.ts",
+      "default": "./dist/core/agent_identity.js"
+    },
+    "./manifest": {
+      "types": "./dist/core/agent_manifest.d.ts",
+      "default": "./dist/core/agent_manifest.js"
+    },
+    "./roles": {
+      "types": "./dist/core/agent_roles.d.ts",
+      "default": "./dist/core/agent_roles.js"
+    },
+    "./orchestrator": {
+      "types": "./dist/core/orchestrator.d.ts",
+      "default": "./dist/core/orchestrator.js"
+    },
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "default": "./dist/tools/index.js"
+    },
+    "./plugins": {
+      "types": "./dist/plugins/plugin_registry.d.ts",
+      "default": "./dist/plugins/plugin_registry.js"
+    },
+    "./extensions": {
+      "types": "./dist/extensions/extension_manager.d.ts",
+      "default": "./dist/extensions/extension_manager.js"
+    },
+    "./agents": {
+      "types": "./dist/agents/index.d.ts",
+      "default": "./dist/agents/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "typecheck": "tsc --noEmit",
+    "clean": "rm -rf dist",
+    "prepare": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.4.0",
+    "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "bulkhead",
+    "agent-security",
+    "ai-agents",
+    "containment",
+    "rbac",
+    "policy-engine",
+    "multi-agent",
+    "orchestration",
+    "access-control",
+    "identity-verification",
+    "hmac",
+    "circuit-breaker",
+    "typescript"
+  ],
+  "author": "Christopher S. Cave",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Caveman410/bulkhead"
+  },
+  "homepage": "https://github.com/Caveman410/bulkhead#readme",
+  "bugs": {
+    "url": "https://github.com/Caveman410/bulkhead/issues"
+  }
+}
