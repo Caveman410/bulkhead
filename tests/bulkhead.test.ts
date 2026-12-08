@@ -31,8 +31,10 @@ import {
   isPolicySuspended,
   getViolations,
   onPolicyEvent,
-  // Orchestrator
+  // Orchestrator & Drop-in Guard
   Orchestrator,
+  createAgentGuard,
+  BulkheadBlockedError,
   // Tools
   registerTool,
   executeTool,
@@ -54,6 +56,7 @@ import {
   resetAllState,
   type PolicyEvent,
   type ExtensionDefinition,
+  type GuardAuditEvent,
 } from '../src/index.js';
 
 const TEST_SECRET = 'bulkhead-test-secret-key-at-least-32-bytes-long-0123456789';
@@ -749,3 +752,89 @@ describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
     expect(analysis.overallScore).toBeLessThan(70);
   });
 });
+
+// ─── 6. Drop-In Tool Guard (MCP & AI SDK Adapter) ─────────────────────────────
+
+describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
+  beforeEach(() => {
+    initDefaultSquad();
+  });
+
+  it('wraps tool maps with policy gating, async human-in-the-loop approval, and audit logging', async () => {
+    const audits: GuardAuditEvent[] = [];
+    const approvalCalls: string[] = [];
+
+    const guard = createAgentGuard({
+      agent: 'backend',
+      onApprovalRequired: async ({ operation, approvalChain }) => {
+        approvalCalls.push(`${operation}:${approvalChain.join('+')}`);
+        return { approved: true, approvers: ['ops', 'commander'] };
+      },
+      onAudit: (ev) => {
+        audits.push(ev);
+      },
+    });
+
+    const tools = guard.wrapToolMap(
+      {
+        query_database: async (sql: string) => ({ rows: [sql] }),
+        drop_database: async (table: string) => ({ dropped: table }),
+      },
+      {
+        query_database: { requiredPermissions: ['read'] },
+        drop_database: { requiredPermissions: ['execute'] },
+      }
+    );
+
+    // Core op executes immediately
+    const queryRes = await tools.query_database('SELECT 1');
+    expect(queryRes).toEqual({ rows: ['SELECT 1'] });
+
+    // Restricted op pauses for async approval bridge and verifies full chain via executeApproved()
+    const dropRes = await tools.drop_database('temp_sessions');
+    expect(dropRes).toEqual({ dropped: 'temp_sessions' });
+    expect(approvalCalls).toEqual(['drop_database:ops+commander']);
+    expect(audits.filter(a => a.outcome === 'allowed')).toHaveLength(2);
+  });
+
+  it('rejects self-approval returned by approval bridge and blocks suspended agents immediately', async () => {
+    const badGuard = createAgentGuard({
+      agent: 'backend',
+      onApprovalRequired: async () => ({
+        approved: true,
+        approvers: ['backend'], // adversarial self-approval attempt
+      }),
+    });
+
+    const guardedDrop = badGuard.wrap('drop_database', async () => 'should-not-run');
+    await expect(guardedDrop()).rejects.toMatchObject({
+      name: 'BulkheadBlockedError',
+      code: 'APPROVAL_REJECTED',
+    });
+
+    suspendAgent('backend', 'manual seal');
+    const guardedRead = badGuard.wrap('query_database', async () => 'ok');
+    await expect(guardedRead()).rejects.toBeInstanceOf(BulkheadBlockedError);
+    await expect(guardedRead()).rejects.toMatchObject({ code: 'IDENTITY_INVALID' });
+  });
+
+  it('wraps MCP handlers with structured isError responses instead of throwing by default', async () => {
+    const guard = createAgentGuard({ agent: 'backend' }); // no approval bridge configured
+
+    const mcpDrop = guard.wrapMcpHandler('drop_database', async (input: { table: string }) => ({
+      content: [{ type: 'text', text: `Dropped ${input.table}` }],
+    }));
+
+    const blocked = await mcpDrop({ table: 'users' });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.content[0].text).toContain('[BULKHEAD:APPROVAL_REQUIRED]');
+
+    const mcpRead = guard.wrapMcpHandler('query_database', async (input: { sql: string }) => ({
+      content: [{ type: 'text', text: `OK:${input.sql}` }],
+    }));
+    const ok = await mcpRead({ sql: 'SELECT 42' });
+    expect(ok.isError).toBeUndefined();
+    expect(ok.content[0].text).toBe('OK:SELECT 42');
+  });
+});
+

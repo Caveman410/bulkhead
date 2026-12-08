@@ -135,6 +135,7 @@ Import everything from `@bulkhead/agent-security` or pick individual modules:
 | `@bulkhead/agent-security/manifest` | `src/core/agent_manifest.ts` | Capability manifests, multi-step independent approval chains, conflict-of-interest checks, cooldowns, hourly rate limits, authorized overrides, real auto-suspension |
 | `@bulkhead/agent-security/roles` | `src/core/agent_roles.ts` | Hierarchical RBAC, downward-only delegation, rank-checked temporary grants, skill routing, workload tracking |
 | `@bulkhead/agent-security/orchestrator` | `src/core/orchestrator.ts` | Sequential/parallel/pipeline/race/conditional workflows, explicit `task.approvedBy`, circuit breakers, mutually verified messaging, trace spans, checkpoints |
+| `@bulkhead/agent-security/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge |
 | `@bulkhead/agent-security/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 10 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
 | `@bulkhead/agent-security/plugins` | `src/plugins/plugin_registry.ts` | Dynamic plugin lifecycle, dependency/conflict resolution, before/after/error hooks, auto-disable on repeated errors |
 | `@bulkhead/agent-security/extensions` | `src/extensions/extension_manager.ts` | Versioned feature packs with config schema validation, dependency ordering, and automatic rollback on failed upgrades |
@@ -142,10 +143,40 @@ Import everything from `@bulkhead/agent-security` or pick individual modules:
 
 ---
 
+## Drop-In MCP & AI SDK Tool Guard (5 Lines)
+
+Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK `execute` callback without rewriting your agent stack:
+
+```ts
+import { initializeAgent, createAgentGuard } from '@bulkhead/agent-security';
+
+initializeAgent('backend');
+
+const guard = createAgentGuard({
+  agent: 'backend',
+  onApprovalRequired: async ({ operation, approvalChain }) => {
+    // Wire to Slack, Discord, CLI prompt, or BULKHEAD Pro Control Deck
+    return { approved: true, approvers: approvalChain };
+  },
+});
+
+const safeTools = guard.wrapToolMap({
+  query_database: async (sql: string) => ({ rows: [], sql }),
+  drop_database: async (table: string) => ({ dropped: table }),
+});
+
+await safeTools.query_database('SELECT 1'); // allowed immediately
+await safeTools.drop_database('sessions');  // pauses -> runs onApprovalRequired -> verified via executeApproved()
+```
+
+For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
+
+---
+
 ## Containment Guarantees
 
 1. **No Self-Approval & Full Chain Verification** — `executeApproved()` rejects any requester attempting to approve its own operation, checks `detectConflictOfInterest()` across approvers, verifies every approver's active HMAC identity, requires *every* approver listed in `approvalChain`, and enforces cooldowns and hourly rate limits even on approved executions.
-2. **Real Auto-Suspension Seals the Compartment** — Out-of-manifest attempts always log a `PolicyViolation` (even under `delegate` escalation). Reaching `maxViolationsBeforeSuspend` marks the agent policy-suspended **and** calls `suspendAgent()` in the identity layer, blocking all subsequent `enforcePolicy()`, `executeApproved()`, `executeTool()`, and `verifyMutual()` calls until explicitly cleared and resumed.
+2. **Real Auto-Suspension Seals the Compartment** — Out-of-manifest attempts always log a `PolicyViolation` (even under `delegate` escalation). Reaching `maxViolationsBeforeSuspend` marks the agent policy-suspended **and** calls `suspendAgent()` in the identity layer, blocking all subsequent `enforcePolicy()`, `executeApproved()`, `executeTool()`, `createAgentGuard()`, and `verifyMutual()` calls until explicitly cleared and resumed.
 3. **Authorized Overrides Only** — `grantOverride()` verifies the granter's active identity and requires either `admin` permission or `(granter !== target && hasPermission(granter, 'approve') && granterLevel > targetLevel)`. Unauthorized callers throw and record a violation.
 4. **No Silent Orchestrator Auto-Approval** — `Orchestrator` never auto-approves restricted operations using `workflow.initiatedBy`; callers must explicitly pass `task.approvedBy`.
 5. **Three-Gate Tool Execution** — `executeTool()` enforces `verifyAgent()`, `hasPermission()` for every `requiredPermissions` entry, and `validateInput()` before invoking any tool.
@@ -159,7 +190,18 @@ BULKHEAD is an **in-process TypeScript security and containment library**, not a
 
 - **In-process trust boundary:** Because state lives in Node.js memory, callers running arbitrary untrusted code in the same V8 isolate could bypass in-process guards unless isolated in a separate worker, container, or VM.
 - **Subprocess execution (`code_execute`):** Scrubs sensitive environment variables, avoids shell interpolation, and enforces timeouts and buffer caps, **but is not an OS/container sandbox** — it does not restrict filesystem or network syscalls. Pair with containers, gVisor, Firecracker, or nsjail when executing untrusted code.
-- **Persistence:** Identity registries, policy state, rate limits, and audit logs are in-memory by default. Production multi-instance deployments should persist audit trails and rate-limit counters in a shared datastore.
+- **Persistence:** Identity registries, policy state, rate limits, and audit logs are in-memory by default in the MIT core.
+
+---
+
+## Need Persistent Audit Trails, Slack/Discord Approvals & a Control Deck UI?
+
+The core `@bulkhead/agent-security` library is 100% free and MIT-licensed forever. If you want a ready-to-deploy self-hosted production starter kit on top of BULKHEAD, **BULKHEAD Pro Starter Kit** adds:
+
+- **Self-Hosted Control Deck UI** — live fleet status, 1-click **Seal Compartment** kill-switch, and 1-click **Approve / Deny** queue streamed via SSE
+- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls mid-flight and resume via HMAC-signed one-time action links
+- **Persistent SQLite Audit & Containment Store** — survives restarts, re-seals suspended agents on boot, and exports JSON/CSV compliance trails
+- **Copy-Paste MCP & AI SDK Examples + Docker Deployment**
 
 ---
 

@@ -9,6 +9,7 @@ export * from './core/agent_identity.js';
 export * from './core/agent_manifest.js';
 export * from './core/agent_roles.js';
 export * from './core/orchestrator.js';
+export * from './core/tool_guard.js';
 export * from './tools/index.js';
 export * from './plugins/plugin_registry.js';
 export * from './extensions/extension_manager.js';

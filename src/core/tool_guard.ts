@@ -1,0 +1,418 @@
+/**
+ * BULKHEAD Drop-In Tool Guard — Framework-Agnostic Containment Wrapper
+ *
+ * Wraps any existing tool handler (MCP server tool, OpenAI function call,
+ * Anthropic tool use, Vercel AI SDK `execute`, or custom async function)
+ * with deterministic BULKHEAD enforcement:
+ *  1. Cryptographic identity verification (`verifyAgent`)
+ *  2. Hierarchical RBAC permission check (`hasPermission`)
+ *  3. Capability manifest policy check (`enforcePolicy`)
+ *  4. Optional async human-in-the-loop / multi-approver hook (`onApprovalRequired`)
+ *     verified through `executeApproved()` (no self-approval, full chain, cooldowns)
+ *  5. Structured audit hook (`onAudit`) for persistence and observability
+ */
+
+import { randomUUID } from 'node:crypto';
+import type { AgentId } from './agent_identity.js';
+import { verifyAgent } from './agent_identity.js';
+import type { PermissionScope } from './agent_roles.js';
+import { hasPermission } from './agent_roles.js';
+import type { PolicyDecision } from './agent_manifest.js';
+import { enforcePolicy, executeApproved } from './agent_manifest.js';
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export type GuardBlockCode =
+  | 'IDENTITY_INVALID'
+  | 'PERMISSION_DENIED'
+  | 'POLICY_DENIED'
+  | 'APPROVAL_REQUIRED'
+  | 'APPROVAL_DENIED'
+  | 'APPROVAL_REJECTED';
+
+export class BulkheadBlockedError extends Error {
+  readonly code: GuardBlockCode;
+  readonly agent: AgentId;
+  readonly operation: string;
+  readonly requiresApproval: boolean;
+  readonly approvalChain: AgentId[];
+  readonly decision?: PolicyDecision;
+
+  constructor(params: {
+    code: GuardBlockCode;
+    agent: AgentId;
+    operation: string;
+    message: string;
+    requiresApproval?: boolean;
+    approvalChain?: AgentId[];
+    decision?: PolicyDecision;
+  }) {
+    super(params.message);
+    this.name = 'BulkheadBlockedError';
+    this.code = params.code;
+    this.agent = params.agent;
+    this.operation = params.operation;
+    this.requiresApproval = params.requiresApproval ?? false;
+    this.approvalChain = params.approvalChain ?? [];
+    this.decision = params.decision;
+  }
+}
+
+export interface ApprovalRequestContext {
+  requestId: string;
+  agent: AgentId;
+  operation: string;
+  args: unknown[];
+  approvalChain: AgentId[];
+  decision: PolicyDecision;
+}
+
+export interface ApprovalResolution {
+  approved: boolean;
+  approvers?: AgentId | AgentId[];
+  reason?: string;
+}
+
+export interface GuardAuditEvent {
+  requestId: string;
+  timestamp: number;
+  agent: AgentId;
+  operation: string;
+  outcome: 'allowed' | 'blocked' | 'error';
+  code?: GuardBlockCode;
+  reason: string;
+  approvers?: AgentId[];
+  durationMs: number;
+}
+
+export interface AgentGuardOptions {
+  agent: AgentId;
+  /**
+   * Optional async bridge called when an operation requires approval.
+   * Return `{ approved: true, approvers: ['ops', 'commander'] }` once
+   * human or multi-agent sign-off completes; BULKHEAD still verifies the
+   * full independent approval chain, cooldowns, and rate limits via `executeApproved()`.
+   */
+  onApprovalRequired?: (context: ApprovalRequestContext) => Promise<ApprovalResolution>;
+  /** Optional observer for persistent audit logging or telemetry. */
+  onAudit?: (event: GuardAuditEvent) => void | Promise<void>;
+}
+
+export interface WrapOperationOptions {
+  requiredPermissions?: PermissionScope[];
+  approvedBy?: AgentId | AgentId[];
+}
+
+export interface McpToolResponse {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+}
+
+export interface AgentGuard {
+  readonly agent: AgentId;
+  /** Wrap any sync or async function with BULKHEAD identity, RBAC, and policy gates. */
+  wrap<TArgs extends unknown[], TResult>(
+    operation: string,
+    fn: (...args: TArgs) => Promise<TResult> | TResult,
+    options?: WrapOperationOptions
+  ): (...args: TArgs) => Promise<TResult>;
+
+  /** Wrap a map of named tool functions (e.g., AI SDK / OpenAI tool handlers) in one call. */
+  wrapToolMap<
+    TMap extends Record<string, (...args: never[]) => unknown>
+  >(
+    tools: TMap,
+    optionsByTool?: Partial<Record<keyof TMap, WrapOperationOptions>>
+  ): {
+    [K in keyof TMap]: (...args: Parameters<TMap[K]>) => Promise<Awaited<ReturnType<TMap[K]>>>;
+  };
+
+  /**
+   * Wrap an MCP CallTool handler. By default (`failMode: 'mcp-error'`),
+   * blocked invocations return a structured MCP error payload instead of
+   * crashing the MCP server transport.
+   */
+  wrapMcpHandler<TInput, TResult extends McpToolResponse>(
+    operation: string,
+    handler: (input: TInput) => Promise<TResult> | TResult,
+    options?: WrapOperationOptions & { failMode?: 'mcp-error' | 'throw' }
+  ): (input: TInput) => Promise<TResult | McpToolResponse>;
+}
+
+// ─── Guard Factory ────────────────────────────────────────────────────────────
+
+async function emitAudit(
+  hook: AgentGuardOptions['onAudit'],
+  event: GuardAuditEvent
+): Promise<void> {
+  if (!hook) return;
+  try {
+    await hook(event);
+  } catch {
+    // Audit observers must never suppress security enforcement
+  }
+}
+
+export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
+  const { agent, onApprovalRequired, onAudit } = options;
+
+  function wrap<TArgs extends unknown[], TResult>(
+    operation: string,
+    fn: (...args: TArgs) => Promise<TResult> | TResult,
+    wrapOpts: WrapOperationOptions = {}
+  ): (...args: TArgs) => Promise<TResult> {
+    return async (...args: TArgs): Promise<TResult> => {
+      const requestId = randomUUID();
+      const start = Date.now();
+
+      // 1. Identity verification
+      const idCheck = verifyAgent(agent);
+      if (!idCheck.valid) {
+        const reason = `Identity verification failed for "${agent}": ${idCheck.reason}`;
+        await emitAudit(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation,
+          outcome: 'blocked',
+          code: 'IDENTITY_INVALID',
+          reason,
+          durationMs: Date.now() - start,
+        });
+        throw new BulkheadBlockedError({
+          code: 'IDENTITY_INVALID',
+          agent,
+          operation,
+          message: reason,
+        });
+      }
+
+      // 2. RBAC permissions check
+      if (wrapOpts.requiredPermissions?.length) {
+        const missing = wrapOpts.requiredPermissions.filter(p => !hasPermission(agent, p));
+        if (missing.length > 0) {
+          const reason = `Permission denied for "${agent}" on "${operation}": missing [${missing.join(', ')}]`;
+          await emitAudit(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation,
+            outcome: 'blocked',
+            code: 'PERMISSION_DENIED',
+            reason,
+            durationMs: Date.now() - start,
+          });
+          throw new BulkheadBlockedError({
+            code: 'PERMISSION_DENIED',
+            agent,
+            operation,
+            message: reason,
+          });
+        }
+      }
+
+      // 3. Policy enforcement
+      const decision = enforcePolicy(agent, operation);
+      let usedApprovers: AgentId[] | undefined;
+
+      if (!decision.allowed) {
+        if (!decision.requiresApproval) {
+          await emitAudit(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation,
+            outcome: 'blocked',
+            code: 'POLICY_DENIED',
+            reason: decision.reason,
+            durationMs: Date.now() - start,
+          });
+          throw new BulkheadBlockedError({
+            code: 'POLICY_DENIED',
+            agent,
+            operation,
+            message: decision.reason,
+            decision,
+          });
+        }
+
+        // Requires approval — check explicit approvedBy or async onApprovalRequired bridge
+        const requiredChain = decision.approvalChain ?? [];
+        let candidateApprovers: AgentId | AgentId[] | undefined = wrapOpts.approvedBy;
+
+        if (!candidateApprovers) {
+          if (!onApprovalRequired) {
+            await emitAudit(onAudit, {
+              requestId,
+              timestamp: Date.now(),
+              agent,
+              operation,
+              outcome: 'blocked',
+              code: 'APPROVAL_REQUIRED',
+              reason: decision.reason,
+              durationMs: Date.now() - start,
+            });
+            throw new BulkheadBlockedError({
+              code: 'APPROVAL_REQUIRED',
+              agent,
+              operation,
+              message: decision.reason,
+              requiresApproval: true,
+              approvalChain: requiredChain,
+              decision,
+            });
+          }
+
+          const resolution = await onApprovalRequired({
+            requestId,
+            agent,
+            operation,
+            args,
+            approvalChain: requiredChain,
+            decision,
+          });
+
+          if (!resolution.approved || !resolution.approvers) {
+            const reason = resolution.reason ?? `Approval denied for "${operation}"`;
+            await emitAudit(onAudit, {
+              requestId,
+              timestamp: Date.now(),
+              agent,
+              operation,
+              outcome: 'blocked',
+              code: 'APPROVAL_DENIED',
+              reason,
+              durationMs: Date.now() - start,
+            });
+            throw new BulkheadBlockedError({
+              code: 'APPROVAL_DENIED',
+              agent,
+              operation,
+              message: reason,
+              requiresApproval: true,
+              approvalChain: requiredChain,
+              decision,
+            });
+          }
+
+          candidateApprovers = resolution.approvers;
+        }
+
+        const approvedCheck = executeApproved(agent, operation, candidateApprovers);
+        if (!approvedCheck.allowed) {
+          await emitAudit(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation,
+            outcome: 'blocked',
+            code: 'APPROVAL_REJECTED',
+            reason: approvedCheck.reason,
+            approvers: Array.isArray(candidateApprovers) ? candidateApprovers : [candidateApprovers],
+            durationMs: Date.now() - start,
+          });
+          throw new BulkheadBlockedError({
+            code: 'APPROVAL_REJECTED',
+            agent,
+            operation,
+            message: approvedCheck.reason,
+            requiresApproval: true,
+            approvalChain: requiredChain,
+            decision: approvedCheck,
+          });
+        }
+
+        usedApprovers = Array.isArray(candidateApprovers)
+          ? [...candidateApprovers]
+          : [candidateApprovers];
+      }
+
+      // 4. Execute underlying handler
+      try {
+        const result = await fn(...args);
+        await emitAudit(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation,
+          outcome: 'allowed',
+          reason: usedApprovers
+            ? `Executed with approval from [${usedApprovers.join(', ')}]`
+            : decision.reason,
+          approvers: usedApprovers,
+          durationMs: Date.now() - start,
+        });
+        return result;
+      } catch (err) {
+        await emitAudit(onAudit, {
+          requestId,
+          timestamp: Date.now(),
+          agent,
+          operation,
+          outcome: 'error',
+          reason: err instanceof Error ? err.message : String(err),
+          approvers: usedApprovers,
+          durationMs: Date.now() - start,
+        });
+        throw err;
+      }
+    };
+  }
+
+  function wrapToolMap<TMap extends Record<string, (...args: never[]) => unknown>>(
+    tools: TMap,
+    optionsByTool: Partial<Record<keyof TMap, WrapOperationOptions>> = {}
+  ): {
+    [K in keyof TMap]: (...args: Parameters<TMap[K]>) => Promise<Awaited<ReturnType<TMap[K]>>>;
+  } {
+    const wrapped = {} as {
+      [K in keyof TMap]: (...args: Parameters<TMap[K]>) => Promise<Awaited<ReturnType<TMap[K]>>>;
+    };
+
+    for (const key of Object.keys(tools) as Array<keyof TMap>) {
+      const fn = tools[key] as unknown as (...args: Parameters<TMap[typeof key]>) => ReturnType<TMap[typeof key]>;
+      wrapped[key] = wrap(
+        String(key),
+        fn,
+        optionsByTool[key]
+      ) as (...args: Parameters<TMap[typeof key]>) => Promise<Awaited<ReturnType<TMap[typeof key]>>>;
+    }
+
+    return wrapped;
+  }
+
+  function wrapMcpHandler<TInput, TResult extends McpToolResponse>(
+    operation: string,
+    handler: (input: TInput) => Promise<TResult> | TResult,
+    handlerOpts: WrapOperationOptions & { failMode?: 'mcp-error' | 'throw' } = {}
+  ): (input: TInput) => Promise<TResult | McpToolResponse> {
+    const failMode = handlerOpts.failMode ?? 'mcp-error';
+    const guarded = wrap<[TInput], TResult>(operation, handler, handlerOpts);
+
+    return async (input: TInput): Promise<TResult | McpToolResponse> => {
+      try {
+        return await guarded(input);
+      } catch (err) {
+        if (err instanceof BulkheadBlockedError && failMode === 'mcp-error') {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: `[BULKHEAD:${err.code}] ${err.message}`,
+              },
+            ],
+          };
+        }
+        throw err;
+      }
+    };
+  }
+
+  return {
+    agent,
+    wrap,
+    wrapToolMap,
+    wrapMcpHandler,
+  };
+}

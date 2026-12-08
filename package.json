@@ -26,6 +26,10 @@
       "types": "./dist/core/orchestrator.d.ts",
       "default": "./dist/core/orchestrator.js"
     },
+    "./guard": {
+      "types": "./dist/core/tool_guard.d.ts",
+      "default": "./dist/core/tool_guard.js"
+    },
     "./tools": {
       "types": "./dist/tools/index.d.ts",
       "default": "./dist/tools/index.js"
