@@ -269,12 +269,12 @@ BULKHEAD is an **in-process TypeScript security and containment library** (plus 
 
 ## Need Persistent Audit Trails, Slack/Discord Approvals & a Control Deck UI?
 
-The core `@bulkhead/agent-security` library is 100% free and MIT-licensed forever. If you want a ready-to-deploy self-hosted production starter kit on top of BULKHEAD, **BULKHEAD Pro Starter Kit** adds:
+The core `@bulkhead/agent-security` library is 100% free and MIT-licensed forever. If you want the complete self-hosted production control plane on top of BULKHEAD, **BULKHEAD Pro** adds:
 
-- **Self-Hosted Control Deck UI** — live fleet status, 1-click **Seal Compartment** kill-switch, and 1-click **Approve / Deny** queue streamed via SSE
-- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls & **transparent MCP proxy calls** mid-flight and resume via HMAC-signed one-time action links
-- **Persistent SQLite Audit & Containment Store** — survives restarts, re-seals suspended agents on boot, and exports JSON/CSV compliance trails
-- **Copy-Paste MCP Proxy, MCP SDK & AI SDK Examples + Docker Deployment**
+- **Self-Hosted Control Deck UI** — live fleet status, 1-click **Seal Compartment** kill-switch, live per-agent **Budget & Loop Cap Editor**, zero-side-effect **Policy Dry-Run Tester**, and **Webhook Health & Self-Test** streamed via SSE
+- **1-Command Setup & Cross-Process Multi-MCP Sync** — `npm run init`, `npm run doctor`, secret-safe `--env-file` IDE configs (Claude Desktop, Cursor, Claude Code, Codex), and shared SQLite WAL sync across multiple wrapped MCP servers
+- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls & **transparent MCP proxy calls** mid-flight, retry transient webhook failures, and resume via unfurler-safe HMAC-signed one-time links
+- **Restart-Safe SQLite WAL Persistence & Production Ops Kit** — re-seals suspended agents and restores budget caps on boot, streams RFC-4180 CSV/NDJSON/JSON exports, and ships Caddy, Nginx, Cloudflare Tunnel, systemd, and Docker Compose configs
 
 ---
 
