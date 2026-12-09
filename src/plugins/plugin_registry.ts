@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Plugin Registry — Dynamic plugin lifecycle management
+ * Glassbooth Plugin Registry — Dynamic plugin lifecycle management
  *
  * Plugins extend agent capabilities at runtime without modifying core code.
  * Each plugin declares its hooks, dependencies, and compatibility constraints.
@@ -28,7 +28,7 @@ export interface PluginManifest {
   author: string;
   license: string;
   compatibility: {
-    bulkheadVersion: string;        // semver range e.g. ">=1.0.0"
+    glassboothVersion: string;      // semver range e.g. ">=2.0.0"
     nodeVersion?: string;           // semver range
     requiredPlugins?: string[];     // plugin names this depends on
     conflictsWith?: string[];       // plugins that can't coexist

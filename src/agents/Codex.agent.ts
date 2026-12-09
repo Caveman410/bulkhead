@@ -1,7 +1,7 @@
 /**
- * BULKHEAD Codex Agent — Code Generation & Static Analysis Agent
+ * Glassbooth Codex Agent — Code Generation & Static Analysis Agent
  *
- * Handles code intelligence tasks within BULKHEAD workflows:
+ * Handles code intelligence tasks within Glassbooth workflows:
  *  - Code generation from natural language prompts
  *  - Multi-provider LLM integration (OpenRouter, Ollama, OpenAI-compatible, local CLI)
  *  - Static code analysis: complexity, dependencies, security patterns, style, performance, types, dead code, duplication
@@ -437,8 +437,8 @@ export class CodexAgent {
           headers: {
             'Authorization': `Bearer ${provider.apiKey}`,
             'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://github.com/Caveman410/bulkhead',
-            'X-Title': 'BULKHEAD Codex Agent',
+            'HTTP-Referer': 'https://github.com/Caveman410/glassbooth',
+            'X-Title': 'Glassbooth Codex Agent',
           },
           body: JSON.stringify({
             model: provider.model,
@@ -971,7 +971,7 @@ export class CodexAgent {
   }
 
   private defaultSystemPrompt(): string {
-    return `You are the BULKHEAD Codex Agent — a code generation and static analysis assistant specializing in TypeScript, Node.js, and modern full-stack engineering.
+    return `You are the Glassbooth Codex Agent — a code generation and static analysis assistant specializing in TypeScript, Node.js, and modern full-stack engineering.
 
 Rules:
 - Generate clean, type-safe, production-quality code

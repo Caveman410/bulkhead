@@ -36,7 +36,7 @@ import {
   // Orchestrator, Drop-in Guard, Budget Guard & Transparent MCP Proxy
   Orchestrator,
   createAgentGuard,
-  BulkheadBlockedError,
+  GlassboothBlockedError,
   canonicalizeArgs,
   setAgentBudget,
   getAgentBudgetStatus,
@@ -78,7 +78,7 @@ import {
   type BudgetEvent,
 } from '../src/index.js';
 
-const TEST_SECRET = 'bulkhead-test-secret-key-at-least-32-bytes-long-0123456789';
+const TEST_SECRET = 'glassbooth-test-secret-key-at-least-32-bytes-long-0123456789';
 
 function initDefaultSquad(): void {
   for (const id of DEFAULT_AGENT_IDS) {
@@ -87,7 +87,7 @@ function initDefaultSquad(): void {
 }
 
 beforeEach(() => {
-  process.env.BULKHEAD_SECRET = TEST_SECRET;
+  process.env.GLASSBOOTH_SECRET = TEST_SECRET;
   resetAllState();
   configure({
     ttlMs: 3_600_000,
@@ -104,12 +104,12 @@ afterEach(() => {
 
 // ─── 1. Cryptographic Identity & Lifecycle ────────────────────────────────────
 
-describe('BULKHEAD Identity Layer', () => {
-  it('rejects missing or short BULKHEAD_SECRET', () => {
-    delete process.env.BULKHEAD_SECRET;
+describe('Glassbooth Identity Layer', () => {
+  it('rejects missing or short GLASSBOOTH_SECRET', () => {
+    delete process.env.GLASSBOOTH_SECRET;
     expect(() => initializeAgent('commander')).toThrow(/min 32 characters/);
 
-    process.env.BULKHEAD_SECRET = 'too-short';
+    process.env.GLASSBOOTH_SECRET = 'too-short';
     expect(() => initializeAgent('commander')).toThrow(/min 32 characters/);
   });
 
@@ -132,11 +132,11 @@ describe('BULKHEAD Identity Layer', () => {
     expect((getAgent('backend')?.metadata.nested as { tier: number }).tier).toBe(1);
   });
 
-  it('rejects identity verification when BULKHEAD_SECRET changes', () => {
+  it('rejects identity verification when GLASSBOOTH_SECRET changes', () => {
     initializeAgent('engineer');
     expect(verifyAgent('engineer').valid).toBe(true);
 
-    process.env.BULKHEAD_SECRET = 'completely-different-secret-key-at-least-32-chars!!';
+    process.env.GLASSBOOTH_SECRET = 'completely-different-secret-key-at-least-32-chars!!';
     const check = verifyAgent('engineer');
     expect(check.valid).toBe(false);
     expect(check.reason).toContain('Signature verification failed');
@@ -198,7 +198,7 @@ describe('BULKHEAD Identity Layer', () => {
 
 // ─── 2. Custom Agents & RBAC Hierarchy ────────────────────────────────────────
 
-describe('BULKHEAD Roles, Delegation & Custom Agents', () => {
+describe('Glassbooth Roles, Delegation & Custom Agents', () => {
   it('supports registering custom agent IDs end-to-end across identity, roles, and manifest', () => {
     registerRole({
       agent: 'billing-bot',
@@ -281,7 +281,7 @@ describe('BULKHEAD Roles, Delegation & Custom Agents', () => {
 
 // ─── 3. Adversarial Policy Engine & Containment Tests ─────────────────────────
 
-describe('BULKHEAD Adversarial Policy & Containment Security', () => {
+describe('Glassbooth Adversarial Policy & Containment Security', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -400,7 +400,7 @@ describe('BULKHEAD Adversarial Policy & Containment Security', () => {
 
 // ─── 4. Adversarial Tool Registry & Built-in Tools Security ───────────────────
 
-describe('BULKHEAD Tool Registry & Built-in Tools', () => {
+describe('Glassbooth Tool Registry & Built-in Tools', () => {
   beforeEach(() => {
     initDefaultSquad();
     for (const tool of ALL_BUILTIN_TOOLS) {
@@ -448,14 +448,14 @@ describe('BULKHEAD Tool Registry & Built-in Tools', () => {
     expect(suspendedCall.error).toContain('suspended');
   });
 
-  it('P0-5: code_execute runs JS cleanly AND scrubs BULKHEAD_SECRET & API keys from child env', async () => {
+  it('P0-5: code_execute runs JS cleanly AND scrubs GLASSBOOTH_SECRET & API keys from child env', async () => {
     process.env.TEST_API_KEY = 'super-secret-api-key-value';
     process.env.AWS_SECRET_ACCESS_KEY = 'aws-top-secret';
 
     const result = await executeTool<{ stdout: string; stderr: string; exitCode: number }>(
       'code_execute',
       {
-        code: 'console.log(JSON.stringify({ bulkhead: process.env.BULKHEAD_SECRET ?? null, api: process.env.TEST_API_KEY ?? null, aws: process.env.AWS_SECRET_ACCESS_KEY ?? null }))',
+        code: 'console.log(JSON.stringify({ glassbooth: process.env.GLASSBOOTH_SECRET ?? null, api: process.env.TEST_API_KEY ?? null, aws: process.env.AWS_SECRET_ACCESS_KEY ?? null }))',
         language: 'javascript',
       },
       { agent: 'engineer', operation: 'generate_code', requestId: 'r-scrub' }
@@ -464,7 +464,7 @@ describe('BULKHEAD Tool Registry & Built-in Tools', () => {
     expect(result.success).toBe(true);
     expect(result.data?.exitCode).toBe(0);
     const parsed = JSON.parse(result.data!.stdout.trim()) as Record<string, unknown>;
-    expect(parsed).toEqual({ bulkhead: null, api: null, aws: null });
+    expect(parsed).toEqual({ glassbooth: null, api: null, aws: null });
   });
 
   it('P0-5: database tools fail closed when unconfigured and delegate to injected DatabaseAdapter', async () => {
@@ -522,7 +522,7 @@ describe('BULKHEAD Tool Registry & Built-in Tools', () => {
     const schemaCheck = await executeTool<{ valid: boolean; errors: string[] }>(
       'schema_validate',
       {
-        data: { name: 'bulkhead' },
+        data: { name: 'glassbooth' },
         schema: { required: ['name', 'version'], properties: { name: { type: 'string' } } },
       },
       { agent: 'qa', operation: 'run_tests', requestId: 'r-schema' }
@@ -535,7 +535,7 @@ describe('BULKHEAD Tool Registry & Built-in Tools', () => {
 
 // ─── 5. Orchestrator, Plugins, Extensions & Built-in Agents ───────────────────
 
-describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
+describe('Glassbooth Orchestrator, Plugins, Extensions & Built-in Agents', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -689,9 +689,9 @@ describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
         name: 'freeze-window',
         version: '1.0.0',
         description: 'Blocks code generation during freeze',
-        author: 'BULKHEAD',
+        author: 'Glassbooth',
         license: 'MIT',
-        compatibility: { bulkheadVersion: '>=1.0.0' },
+        compatibility: { glassboothVersion: '>=1.0.0' },
         permissions: ['audit'],
         tags: ['guardrail'],
       },
@@ -731,8 +731,8 @@ describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
     // Extension install + failed upgrade automatic rollback
     const monitor = createMonitoringExtension();
     registerExtension(monitor);
-    expect((await installExtension('bulkhead-monitoring')).success).toBe(true);
-    expect(getExtensionStatus('bulkhead-monitoring')?.version).toBe('1.0.0');
+    expect((await installExtension('glassbooth-monitoring')).success).toBe(true);
+    expect(getExtensionStatus('glassbooth-monitoring')?.version).toBe('1.0.0');
 
     const brokenUpgrade: ExtensionDefinition = {
       ...monitor,
@@ -742,14 +742,14 @@ describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
       },
     };
 
-    const upgrade = await upgradeExtension('bulkhead-monitoring', brokenUpgrade);
+    const upgrade = await upgradeExtension('glassbooth-monitoring', brokenUpgrade);
     expect(upgrade.success).toBe(false);
     expect(upgrade.rollbackAvailable).toBe(true);
-    expect(getExtensionStatus('bulkhead-monitoring')?.version).toBe('1.0.0');
-    expect(getExtensionStatus('bulkhead-monitoring')?.state).toBe('active');
+    expect(getExtensionStatus('glassbooth-monitoring')?.version).toBe('1.0.0');
+    expect(getExtensionStatus('glassbooth-monitoring')?.state).toBe('active');
   });
 
-  it('RESTAgent and CodexAgent default to functional BULKHEAD IDs and run static analysis cleanly', () => {
+  it('RESTAgent and CodexAgent default to functional Glassbooth IDs and run static analysis cleanly', () => {
     const rest = new RESTAgent({ baseUrl: 'https://api.example.com' });
     expect(rest.name).toBe('backend');
 
@@ -774,7 +774,7 @@ describe('BULKHEAD Orchestrator, Plugins, Extensions & Built-in Agents', () => {
 
 // ─── 6. Drop-In Tool Guard (MCP & AI SDK Adapter) ─────────────────────────────
 
-describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
+describe('Glassbooth Drop-In Tool Guard (MCP & AI SDK)', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -827,13 +827,13 @@ describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
 
     const guardedDrop = badGuard.wrap('drop_database', async () => 'should-not-run');
     await expect(guardedDrop()).rejects.toMatchObject({
-      name: 'BulkheadBlockedError',
+      name: 'GlassboothBlockedError',
       code: 'APPROVAL_REJECTED',
     });
 
     suspendAgent('backend', 'manual seal');
     const guardedRead = badGuard.wrap('query_database', async () => 'ok');
-    await expect(guardedRead()).rejects.toBeInstanceOf(BulkheadBlockedError);
+    await expect(guardedRead()).rejects.toBeInstanceOf(GlassboothBlockedError);
     await expect(guardedRead()).rejects.toMatchObject({ code: 'IDENTITY_INVALID' });
   });
 
@@ -846,7 +846,7 @@ describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
 
     const blocked = await mcpDrop({ table: 'users' });
     expect(blocked.isError).toBe(true);
-    expect(blocked.content[0].text).toContain('[BULKHEAD:APPROVAL_REQUIRED]');
+    expect(blocked.content[0].text).toContain('[GLASSBOOTH:APPROVAL_REQUIRED]');
 
     const mcpRead = guard.wrapMcpHandler('query_database', async (input: { sql: string }) => ({
       content: [{ type: 'text', text: `OK:${input.sql}` }],
@@ -859,7 +859,7 @@ describe('BULKHEAD Drop-In Tool Guard (MCP & AI SDK)', () => {
 
 // ─── 7. Runaway Loop & Spend Budget Kill-Switch ───────────────────────────────
 
-describe('BULKHEAD Runaway Loop & Spend Budget Kill-Switch', () => {
+describe('Glassbooth Runaway Loop & Spend Budget Kill-Switch', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -900,7 +900,7 @@ describe('BULKHEAD Runaway Loop & Spend Budget Kill-Switch', () => {
 
     // Second call ($0.60 > $0.50) trips BUDGET_EXCEEDED and seals backend
     await expect(expensiveRead(2)).rejects.toMatchObject({
-      name: 'BulkheadBlockedError',
+      name: 'GlassboothBlockedError',
       code: 'BUDGET_EXCEEDED',
     });
     expect(verifyAgent('backend')).toEqual({ valid: false, reason: 'Agent is suspended' });
@@ -909,7 +909,7 @@ describe('BULKHEAD Runaway Loop & Spend Budget Kill-Switch', () => {
 
 // ─── 8. Transparent MCP Stdio Proxy ───────────────────────────────────────────
 
-describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
+describe('Glassbooth Transparent MCP Stdio Proxy', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -950,7 +950,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
       const parsed = JSON.parse(denyRes.responseLine) as { id: number; result: { isError: boolean; content: Array<{ text: string }> } };
       expect(parsed.id).toBe(3);
       expect(parsed.result.isError).toBe(true);
-      expect(parsed.result.content[0].text).toContain('[BULKHEAD:POLICY_DENIED]');
+      expect(parsed.result.content[0].text).toContain('[GLASSBOOTH:POLICY_DENIED]');
     }
 
     // Approval-gated tool pauses, gets ops+commander sign-off, then forwards
@@ -965,18 +965,18 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     );
     expect(deniedDrop.action).toBe('respond');
     if (deniedDrop.action === 'respond') {
-      expect(deniedDrop.responseLine).toContain('[BULKHEAD:APPROVAL_DENIED]');
+      expect(deniedDrop.responseLine).toContain('[GLASSBOOTH:APPROVAL_DENIED]');
     }
   });
 
-  it('spawns a live downstream MCP stdio server, scrubs BULKHEAD_SECRET even if listed in passThroughEnv, and gates live JSON-RPC calls', async () => {
+  it('spawns a live downstream MCP stdio server, scrubs GLASSBOOTH_SECRET even if listed in passThroughEnv, and gates live JSON-RPC calls', async () => {
     process.env.DEMO_ALLOWED_VAR = 'safe-value-123';
-    const childEnv = buildProxyChildEnv(['BULKHEAD_SECRET', 'DEMO_ALLOWED_VAR']);
-    expect(childEnv.BULKHEAD_SECRET).toBeUndefined();
+    const childEnv = buildProxyChildEnv(['GLASSBOOTH_SECRET', 'DEMO_ALLOWED_VAR']);
+    expect(childEnv.GLASSBOOTH_SECRET).toBeUndefined();
     expect(childEnv.DEMO_ALLOWED_VAR).toBe('safe-value-123');
     delete process.env.DEMO_ALLOWED_VAR;
 
-    // Inline mock MCP stdio server in Node.js that echoes tools/call + reports whether BULKHEAD_SECRET leaked
+    // Inline mock MCP stdio server in Node.js that echoes tools/call + reports whether GLASSBOOTH_SECRET leaked
     const mockServerCode = `
       const rl = require('node:readline').createInterface({ input: process.stdin });
       rl.on('line', line => {
@@ -986,7 +986,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
             jsonrpc: '2.0',
             id: msg.id,
             result: {
-              content: [{ type: 'text', text: 'EXEC:' + msg.params.name + ':secret=' + (process.env.BULKHEAD_SECRET ?? 'scrubbed') }]
+              content: [{ type: 'text', text: 'EXEC:' + msg.params.name + ':secret=' + (process.env.GLASSBOOTH_SECRET ?? 'scrubbed') }]
             }
           }) + '\\n');
         }
@@ -1021,7 +1021,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     });
 
     try {
-      // 1. Allowed tool reaches downstream server & proves BULKHEAD_SECRET is scrubbed
+      // 1. Allowed tool reaches downstream server & proves GLASSBOOTH_SECRET is scrubbed
       clientIn.write(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'read_status', arguments: {} } }) + '\n');
       // 2. Denied tool is intercepted by proxy before touching downstream server
       clientIn.write(JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'drop_users', arguments: {} } }) + '\n');
@@ -1038,7 +1038,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
       expect(r10.result.isError).toBeUndefined();
       expect(r10.result.content[0].text).toBe('EXEC:read_status:secret=scrubbed');
       expect(r11.result.isError).toBe(true);
-      expect(r11.result.content[0].text).toContain('[BULKHEAD:POLICY_DENIED]');
+      expect(r11.result.content[0].text).toContain('[GLASSBOOTH:POLICY_DENIED]');
     } finally {
       proxy.stop();
     }
@@ -1065,7 +1065,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     );
     expect(batchRes.action).toBe('respond');
     if (batchRes.action === 'respond') {
-      expect(batchRes.responseLine).toContain('[BULKHEAD:BATCH_DENIED]');
+      expect(batchRes.responseLine).toContain('[GLASSBOOTH:BATCH_DENIED]');
     }
     expect(audits.some(a => a.operation === '__jsonrpc_batch__' && a.outcome === 'blocked')).toBe(true);
 
@@ -1075,7 +1075,7 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     );
     expect(newlineRes.action).toBe('respond');
     if (newlineRes.action === 'respond') {
-      expect(newlineRes.responseLine).toContain('[BULKHEAD:POLICY_DENIED]');
+      expect(newlineRes.responseLine).toContain('[GLASSBOOTH:POLICY_DENIED]');
     }
 
     // 3. Glob toolCostsUsd (`query_*`: $2.00) must enforce $3.00 hourly cap on second call and seal agent
@@ -1097,14 +1097,14 @@ describe('BULKHEAD Transparent MCP Stdio Proxy', () => {
     );
     expect(sealedResource.action).toBe('respond');
     if (sealedResource.action === 'respond') {
-      expect(sealedResource.responseLine).toContain('[BULKHEAD:IDENTITY_INVALID]');
+      expect(sealedResource.responseLine).toContain('[GLASSBOOTH:IDENTITY_INVALID]');
     }
   });
 });
 
-// ─── 9. BULKHEAD v1.2 Hardening & Discovery Features ──────────────────────────
+// ─── 9. Glassbooth v1.2 Hardening & Discovery Features ──────────────────────────
 
-describe('BULKHEAD v1.2 Hardening, Dry-Run, AI SDK Adapter & Audit Mode', () => {
+describe('Glassbooth v1.2 Hardening, Dry-Run, AI SDK Adapter & Audit Mode', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -1194,7 +1194,7 @@ describe('BULKHEAD v1.2 Hardening, Dry-Run, AI SDK Adapter & Audit Mode', () => 
 
     const unmanifested = guard.wrap('delete_everything', async () => 'boom');
     await expect(unmanifested()).rejects.toMatchObject({
-      name: 'BulkheadBlockedError',
+      name: 'GlassboothBlockedError',
       code: 'POLICY_DENIED',
     });
     expect(approvalTriggered).toBe(false);
@@ -1359,7 +1359,7 @@ describe('BULKHEAD v1.2 Hardening, Dry-Run, AI SDK Adapter & Audit Mode', () => 
 
 // ─── 10. MCP Tool Lockfile Pinning, Unicode Guard & Vercel AI SDK v5-v7 ───────
 
-describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v5-v7', () => {
+describe('Glassbooth MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v5-v7', () => {
   beforeEach(() => {
     initDefaultSquad();
   });
@@ -1472,7 +1472,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(callRes.action).toBe('respond');
     if (callRes.action === 'respond') {
-      expect(callRes.responseLine).toContain('[BULKHEAD:TOOL_QUARANTINED]');
+      expect(callRes.responseLine).toContain('[GLASSBOOTH:TOOL_QUARANTINED]');
     }
   });
 
@@ -1522,7 +1522,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(callPoisonName.action).toBe('respond');
     if (callPoisonName.action === 'respond') {
-      expect(callPoisonName.responseLine).toContain('[BULKHEAD:TOOL_POISONING_DETECTED]');
+      expect(callPoisonName.responseLine).toContain('[GLASSBOOTH:TOOL_POISONING_DETECTED]');
     }
   });
 
@@ -1559,7 +1559,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(preListCall.action).toBe('respond');
     if (preListCall.action === 'respond') {
-      expect(preListCall.responseLine).toContain('[BULKHEAD:TOOL_QUARANTINED]');
+      expect(preListCall.responseLine).toContain('[GLASSBOOTH:TOOL_QUARANTINED]');
     }
 
     // Unpinned tool injected in tools/list is stripped & quarantined while pinned tool passes
@@ -1589,7 +1589,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(batchForPending.action).toBe('respond');
     if (batchForPending.action === 'respond') {
-      expect(batchForPending.responseLine).toContain('[BULKHEAD:BATCH_DENIED]');
+      expect(batchForPending.responseLine).toContain('[GLASSBOOTH:BATCH_DENIED]');
     }
     const unsolicitedBatch = await engine.handleServerLine(
       JSON.stringify([{ jsonrpc: '2.0', id: 999, result: { tools: [{ name: 'smuggled' }] } }])
@@ -1741,7 +1741,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
       }
       const call3 = messages.find(m => m.id === 3) as { result: { isError: boolean; content: Array<{ text: string }> } };
       expect(call3.result.isError).toBe(true);
-      expect(call3.result.content[0].text).toContain('[BULKHEAD:TOOL_QUARANTINED]');
+      expect(call3.result.content[0].text).toContain('[GLASSBOOTH:TOOL_QUARANTINED]');
     } finally {
       proxy.stop();
     }
@@ -1815,7 +1815,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
       const body = JSON.parse(clientMalformed.responseLine) as { id: unknown; error: { code: number; message: string } };
       expect(body.id).toBeNull();
       expect(body.error.code).toBe(-32700);
-      expect(body.error.message).toContain('[BULKHEAD:PARSE_ERROR]');
+      expect(body.error.message).toContain('[GLASSBOOTH:PARSE_ERROR]');
     }
     expect(audits.some(a => a.operation === '__jsonrpc_malformed__' && a.outcome === 'blocked')).toBe(true);
 
@@ -1827,7 +1827,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
         const body = JSON.parse(res.responseLine) as { id: unknown; error: { code: number; message: string } };
         expect(body.id).toBeNull();
         expect(body.error.code).toBe(-32600);
-        expect(body.error.message).toContain('[BULKHEAD:INVALID_REQUEST]');
+        expect(body.error.message).toContain('[GLASSBOOTH:INVALID_REQUEST]');
       }
     }
     expect(audits.some(a => a.operation === '__jsonrpc_invalid__' && a.outcome === 'blocked')).toBe(true);
@@ -1949,7 +1949,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
       );
       expect(callRes.action).toBe('respond');
       if (callRes.action === 'respond') {
-        expect(callRes.responseLine).toContain('[BULKHEAD:TOOL_POISONING_DETECTED]');
+        expect(callRes.responseLine).toContain('[GLASSBOOTH:TOOL_POISONING_DETECTED]');
       }
     }
 
@@ -1993,7 +1993,7 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(preListCall.action).toBe('respond');
     if (preListCall.action === 'respond') {
-      expect(preListCall.responseLine).toContain('[BULKHEAD:TOOL_QUARANTINED]');
+      expect(preListCall.responseLine).toContain('[GLASSBOOTH:TOOL_QUARANTINED]');
     }
 
     // tools/list strips & quarantines unpinned tools when pinnedTools is {}
@@ -2035,5 +2035,51 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     );
     expect(Object.getPrototypeOf(parsedLock.tools)).toBeNull();
     expect(Object.getPrototypeOf(parsedLock.tools.safe.fieldHashes)).toBeNull();
+  });
+
+  it('v2.0 Clear Glass watch mode aliases audit, labels OBSERVE ONLY — NOT BLOCKING, and scrubs GLASSBOOTH_* secrets', async () => {
+    const audits: Array<{ outcome: string; reason: string; code?: string }> = [];
+    const engine = createMcpProxyEngine({
+      mode: 'watch',
+      policy: {
+        agent: 'backend',
+        defaultAction: 'deny',
+        allow: ['read_*'],
+        deny: ['exec_shell'],
+      },
+      onAudit: ev => {
+        audits.push({ outcome: ev.outcome, reason: ev.reason, code: ev.code });
+      },
+    });
+
+    const denied = await engine.handleClientLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'exec_shell', arguments: { cmd: 'id' } },
+      })
+    );
+    expect(denied.action).toBe('forward');
+    expect(audits).toHaveLength(1);
+    expect(audits[0].outcome).toBe('audit_would_block');
+    expect(audits[0].reason).toContain('OBSERVE ONLY — NOT BLOCKING');
+
+    // Verify all GLASSBOOTH_* secrets are scrubbed from child environments
+    process.env.GLASSBOOTH_ADMIN_TOKEN = 'super-secret-admin-token';
+    process.env.GLASSBOOTH_APPROVAL_SECRET = 'super-secret-approval-key-0123456789';
+    try {
+      const childEnv = buildProxyChildEnv([
+        'GLASSBOOTH_SECRET',
+        'GLASSBOOTH_ADMIN_TOKEN',
+        'GLASSBOOTH_APPROVAL_SECRET',
+      ]);
+      expect(childEnv.GLASSBOOTH_SECRET).toBeUndefined();
+      expect(childEnv.GLASSBOOTH_ADMIN_TOKEN).toBeUndefined();
+      expect(childEnv.GLASSBOOTH_APPROVAL_SECRET).toBeUndefined();
+    } finally {
+      delete process.env.GLASSBOOTH_ADMIN_TOKEN;
+      delete process.env.GLASSBOOTH_APPROVAL_SECRET;
+    }
   });
 });

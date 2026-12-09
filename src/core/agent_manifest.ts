@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Policy Engine & Containment Manifests
+ * Glassbooth Policy Engine & Containment Manifests
  *
  * Security guarantees enforced in code (not prompts):
  *  - Suspended or terminated agents are hard-blocked at enforcePolicy() & executeApproved()
@@ -631,7 +631,7 @@ export function evaluatePolicyDryRun(agent: AgentId, operationName: string): Pol
   if (!manifest) {
     return {
       allowed: false,
-      reason: `No capability manifest registered for "${agent}" (add to BULKHEAD_POLICY_FILE or call registerManifest())`,
+      reason: `No capability manifest registered for "${agent}" (add to GLASSBOOTH_POLICY_FILE or call registerManifest())`,
       requiresApproval: false,
     };
   }

@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Agent Orchestrator — Compartmentalized Multi-Agent Coordinator
+ * Glassbooth Agent Orchestrator — Compartmentalized Multi-Agent Coordinator
  *
  * Manages multi-agent workflow execution under strict containment:
  *  - Workflow modes: sequential, parallel, pipeline, conditional, race
@@ -46,7 +46,7 @@ export interface Task {
   requiredPermissions?: PermissionScope[];
   /**
    * Explicit approver(s) required when the task operation demands policy approval.
-   * BULKHEAD never silently auto-approves using `workflow.initiatedBy`.
+   * Glassbooth never silently auto-approves using `workflow.initiatedBy`.
    */
   approvedBy?: AgentId | AgentId[];
   operation: string;

@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Transparent MCP Stdio Proxy
+ * Glassbooth Transparent MCP Stdio Proxy
  *
  * Sits transparently between any MCP client (Claude Desktop, Cursor, Claude Code,
  * Codex CLI, custom agents) and ANY third-party MCP stdio server without modifying
@@ -10,9 +10,9 @@
  *  2. Match tool name against declarative policy rules (`deny` > `requireApproval` > `allow` > `defaultAction`)
  *  3. Check runaway loop & spend budget guard (`recordAndCheckBudget`) — auto-seals on breach
  *  4. For `require_approval`, invoke optional async `onApprovalRequired` hook
- *     (e.g., BULKHEAD Pro Control Deck + Slack/Discord) and verify full independent chain
+ *     (e.g., Glassbooth Pro Control Deck + Slack/Discord) and verify full independent chain
  *  5. Return compliant MCP JSON-RPC error payload on block; forward to downstream only if permitted
- *  6. Spawn downstream MCP server with scrubbed environment (`BULKHEAD_SECRET` never leaked)
+ *  6. Spawn downstream MCP server with scrubbed environment (`GLASSBOOTH_SECRET` never leaked)
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -31,7 +31,14 @@ import { buildScrubbedEnv } from '../tools/builtin_tools.js';
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type McpRuleAction = 'allow' | 'deny' | 'require_approval';
-export type McpProxyMode = 'enforce' | 'audit';
+export type McpProxyMode = 'enforce' | 'audit' | 'watch';
+
+/**
+ * Normalize `'watch'` (Clear Glass) as an alias of `'audit'` (OBSERVE ONLY — NOT BLOCKING).
+ */
+export function normalizeMcpProxyMode(mode?: McpProxyMode): 'enforce' | 'audit' {
+  return mode === 'audit' || mode === 'watch' ? 'audit' : 'enforce';
+}
 
 export interface McpToolAnnotations {
   title?: string;
@@ -106,13 +113,14 @@ export interface McpQuarantineRecord {
 }
 
 export interface McpProxyPolicyConfig {
-  /** BULKHEAD agent compartment ID represented by this MCP client session. */
+  /** Glassbooth agent compartment ID represented by this MCP client session. */
   agent: AgentId;
   /**
    * Enforcement mode:
-   * - `'enforce'` (default): blocks denied/unapproved/over-budget calls and auto-seals on breach.
-   * - `'audit'`: shadow discovery mode — never blocks policy/budget/approval rules and never auto-seals;
-   *   logs `audit_would_block` events and records observed tool names for starter policy generation.
+   * - `'enforce'` (default, Armed Booth): blocks denied/unapproved/over-budget calls and auto-seals on breach.
+   * - `'audit'` / `'watch'` (Clear Glass — OBSERVE ONLY — NOT BLOCKING): shadow discovery mode — never blocks
+   *   policy/budget/approval rules and never auto-seals; logs `audit_would_block` events and records observed
+   *   tool names for starter policy generation.
    */
   mode?: McpProxyMode;
   /** Action applied to tools that do not match an explicit list. */
@@ -131,8 +139,8 @@ export interface McpProxyPolicyConfig {
   budget?: AgentBudgetPolicy;
   /**
    * Explicit environment variable names to pass through to the downstream MCP
-   * server (e.g., `["DATABASE_URL"]`). `BULKHEAD_SECRET`, `BULKHEAD_APPROVAL_SECRET`,
-   * and `BULKHEAD_ADMIN_TOKEN` are ALWAYS stripped even if listed.
+   * server (e.g., `["DATABASE_URL"]`). `GLASSBOOTH_SECRET`, `GLASSBOOTH_APPROVAL_SECRET`,
+   * and `GLASSBOOTH_ADMIN_TOKEN` (and any `GLASSBOOTH_*` secret/token) are ALWAYS stripped even if listed.
    */
   passThroughEnv?: string[];
   /** Optional MCP tool-definition SHA-256 pinning, drift quarantine, and invisible-Unicode guard. */
@@ -141,7 +149,7 @@ export interface McpProxyPolicyConfig {
 
 export interface McpProxyEngineOptions {
   policy: McpProxyPolicyConfig;
-  /** Optional override for `policy.mode` (`'enforce'` or `'audit'`). */
+  /** Optional override for `policy.mode` (`'enforce'`, `'audit'`, or `'watch'`). */
   mode?: McpProxyMode;
   onApprovalRequired?: (context: ApprovalRequestContext) => Promise<ApprovalResolution>;
   onAudit?: (event: GuardAuditEvent) => void | Promise<void>;
@@ -184,9 +192,9 @@ export interface SpawnedMcpProxy {
 // ─── Pattern Matching ─────────────────────────────────────────────────────────
 
 const NEVER_PASSTHROUGH_KEYS = new Set([
-  'BULKHEAD_SECRET',
-  'BULKHEAD_APPROVAL_SECRET',
-  'BULKHEAD_ADMIN_TOKEN',
+  'GLASSBOOTH_SECRET',
+  'GLASSBOOTH_APPROVAL_SECRET',
+  'GLASSBOOTH_ADMIN_TOKEN',
   'SLACK_WEBHOOK_URL',
   'DISCORD_WEBHOOK_URL',
   'GENERIC_WEBHOOK_URL',
@@ -258,20 +266,20 @@ function buildJsonRpcMcpError(id: unknown, code: string, message: string): strin
       content: [
         {
           type: 'text',
-          text: `[BULKHEAD:${code}] ${message}`,
+          text: `[GLASSBOOTH:${code}] ${message}`,
         },
       ],
     },
   });
 }
 
-function buildJsonRpcProtocolError(id: unknown, rpcCode: number, bulkheadCode: string, message: string): string {
+function buildJsonRpcProtocolError(id: unknown, rpcCode: number, glassboothCode: string, message: string): string {
   return JSON.stringify({
     jsonrpc: '2.0',
     id: id ?? null,
     error: {
       code: rpcCode,
-      message: `[BULKHEAD:${bulkheadCode}] ${message}`,
+      message: `[GLASSBOOTH:${glassboothCode}] ${message}`,
     },
   });
 }
@@ -581,7 +589,7 @@ const RISKY_TOOL_NAME_RE =
 
 export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEngine {
   const { policy, onApprovalRequired, onAudit, onToolObserved } = options;
-  const mode: McpProxyMode = options.mode ?? policy.mode ?? 'enforce';
+  const mode = normalizeMcpProxyMode(options.mode ?? policy.mode);
   const agent = policy.agent;
   const chain = policy.approvalChain?.length ? [...policy.approvalChain] : ['commander'];
   const observedTools = new Set<string>();
@@ -764,7 +772,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       try {
         parsed = JSON.parse(trimmed);
       } catch {
-        const reason = 'Malformed JSON-RPC 2.0 frame blocked by BULKHEAD fail-closed policy';
+        const reason = 'Malformed JSON-RPC 2.0 frame blocked by Glassbooth fail-closed policy';
         await emitAuditSafe(onAudit, {
           requestId: randomUUID(),
           timestamp: Date.now(),
@@ -783,7 +791,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 
       // Fail closed on JSON-RPC 2.0 batch arrays so callers cannot smuggle tools/call past policy checks
       if (Array.isArray(parsed)) {
-        const reason = 'JSON-RPC 2.0 batch arrays are blocked by BULKHEAD proxy policy (send individual requests)';
+        const reason = 'JSON-RPC 2.0 batch arrays are blocked by Glassbooth proxy policy (send individual requests)';
         await emitAuditSafe(onAudit, {
           requestId: randomUUID(),
           timestamp: Date.now(),
@@ -800,7 +808,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         };
       }
       if (!parsed || typeof parsed !== 'object') {
-        const reason = 'Non-object JSON-RPC 2.0 payload blocked by BULKHEAD fail-closed policy';
+        const reason = 'Non-object JSON-RPC 2.0 payload blocked by Glassbooth fail-closed policy';
         await emitAuditSafe(onAudit, {
           requestId: randomUUID(),
           timestamp: Date.now(),
@@ -894,7 +902,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
               operation: toolName,
               outcome: 'audit_would_block',
               code: 'TOOL_POISONING_DETECTED',
-              reason: `[AUDIT MODE] Would block: ${reason}`,
+              reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${reason}`,
               durationMs: Date.now() - start,
             });
           } else {
@@ -928,7 +936,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: toolName,
             outcome: 'audit_would_block',
             code: 'TOOL_QUARANTINED',
-            reason: `[AUDIT MODE] Would block: ${reason}`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${reason}`,
             durationMs: Date.now() - start,
           });
         } else {
@@ -960,7 +968,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: toolName,
             outcome: 'audit_would_block',
             code: 'TOOL_DRIFT_DETECTED',
-            reason: `[AUDIT MODE] Would block: ${reason}`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${reason}`,
             durationMs: Date.now() - start,
           });
         } else {
@@ -993,7 +1001,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
       }
 
       if (ruleAction === 'deny') {
-        const reason = `MCP tool "${toolName}" is denied by BULKHEAD proxy policy for "${agent}"`;
+        const reason = `MCP tool "${toolName}" is denied by Glassbooth proxy policy for "${agent}"`;
         if (mode === 'audit') {
           await emitAuditSafe(onAudit, {
             requestId,
@@ -1002,7 +1010,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: toolName,
             outcome: 'audit_would_block',
             code: 'POLICY_DENIED',
-            reason: `[AUDIT MODE] Would block: ${reason}`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${reason}`,
             durationMs: Date.now() - start,
           });
           return { action: 'forward', rawLine };
@@ -1041,7 +1049,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: toolName,
             outcome: 'audit_would_block',
             code: 'BUDGET_EXCEEDED',
-            reason: `[AUDIT MODE] Would block: ${budgetResult.reason}`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${budgetResult.reason}`,
             durationMs: Date.now() - start,
           });
           return { action: 'forward', rawLine };
@@ -1077,7 +1085,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: toolName,
             outcome: 'audit_would_block',
             code: 'APPROVAL_REQUIRED',
-            reason: `[AUDIT MODE] Would require approval from [${chain.join(' -> ')}] for "${toolName}"`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would require approval from [${chain.join(' -> ')}] for "${toolName}"`,
             durationMs: Date.now() - start,
           });
           return { action: 'forward', rawLine };
@@ -1168,7 +1176,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         outcome: 'allowed',
         reason: usedApprovers
           ? `MCP tool forwarded with approval from [${usedApprovers.join(', ')}]`
-          : `MCP tool permitted by BULKHEAD proxy policy`,
+          : `MCP tool permitted by Glassbooth proxy policy`,
         approvers: usedApprovers,
         durationMs: Date.now() - start,
       });
@@ -1193,7 +1201,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
           operation: '__mcp_server_malformed__',
           outcome: 'blocked',
           code: 'POLICY_DENIED',
-          reason: 'Malformed JSON-RPC 2.0 server frame dropped by BULKHEAD fail-closed policy',
+          reason: 'Malformed JSON-RPC 2.0 server frame dropped by Glassbooth fail-closed policy',
           durationMs: 0,
         });
         return { action: 'drop' };
@@ -1224,7 +1232,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
             operation: '__mcp_server_batch__',
             outcome: 'audit_would_block',
             code: 'POLICY_DENIED',
-            reason: `[AUDIT MODE] Would block: ${reason}`,
+            reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would block: ${reason}`,
             durationMs: 0,
           });
           return { action: 'forward', rawLine };
@@ -1255,7 +1263,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
           operation: '__mcp_server_invalid__',
           outcome: 'blocked',
           code: 'POLICY_DENIED',
-          reason: 'Non-object JSON-RPC 2.0 server payload dropped by BULKHEAD fail-closed policy',
+          reason: 'Non-object JSON-RPC 2.0 server payload dropped by Glassbooth fail-closed policy',
           durationMs: 0,
         });
         return { action: 'drop' };
@@ -1333,7 +1341,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
                 operation: tool.name,
                 outcome: 'audit_would_block',
                 code: 'TOOL_POISONING_DETECTED',
-                reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+                reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would quarantine: ${reason}`,
                 durationMs: 0,
               });
               sanitizedTools.push(rawTool);
@@ -1375,7 +1383,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
               operation: tool.name,
               outcome: 'audit_would_block',
               code: 'TOOL_POISONING_DETECTED',
-              reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+              reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would quarantine: ${reason}`,
               durationMs: 0,
             });
             sanitizedTools.push(rawTool);
@@ -1433,7 +1441,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
                   operation: tool.name,
                   outcome: 'audit_would_block',
                   code: 'TOOL_DRIFT_DETECTED',
-                  reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+                  reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would quarantine: ${reason}`,
                   durationMs: 0,
                 });
                 sanitizedTools.push(rawTool);
@@ -1492,7 +1500,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
               operation: tool.name,
               outcome: 'audit_would_block',
               code: 'TOOL_DRIFT_DETECTED',
-              reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+              reason: `[CLEAR GLASS — OBSERVE ONLY — NOT BLOCKING] Would quarantine: ${reason}`,
               durationMs: 0,
             });
             sanitizedTools.push(rawTool);
@@ -1553,7 +1561,7 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 export function buildProxyChildEnv(passThroughKeys: string[] = []): NodeJS.ProcessEnv {
   const env = buildScrubbedEnv();
   for (const key of passThroughKeys) {
-    if (NEVER_PASSTHROUGH_KEYS.has(key)) continue;
+    if (NEVER_PASSTHROUGH_KEYS.has(key) || /^GLASSBOOTH_.*(SECRET|TOKEN|KEY|PASSWORD|AUTH)/i.test(key)) continue;
     const val = process.env[key];
     if (val !== undefined) {
       env[key] = val;
@@ -1574,7 +1582,7 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
   });
 
   child.on('error', err => {
-    clientErr.write(`[BULKHEAD MCP Proxy] Failed to spawn "${options.command}": ${err.message}\n`);
+    clientErr.write(`[Glassbooth MCP Proxy] Failed to spawn "${options.command}": ${err.message}\n`);
   });
 
   // Forward downstream stderr transparently
@@ -1594,7 +1602,7 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
         }
       })
       .catch(err => {
-        clientErr.write(`[BULKHEAD MCP Proxy] Server inspect error: ${err instanceof Error ? err.message : String(err)}\n`);
+        clientErr.write(`[Glassbooth MCP Proxy] Server inspect error: ${err instanceof Error ? err.message : String(err)}\n`);
       });
   });
 
@@ -1611,7 +1619,7 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
         }
       })
       .catch(err => {
-        clientErr.write(`[BULKHEAD MCP Proxy] Intercept error: ${err instanceof Error ? err.message : String(err)}\n`);
+        clientErr.write(`[Glassbooth MCP Proxy] Intercept error: ${err instanceof Error ? err.message : String(err)}\n`);
       });
   });
 

@@ -1,12 +1,12 @@
 {
-  "name": "@bulkhead/agent-security",
-  "version": "1.2.0",
-  "description": "BULKHEAD — Compartmentalized security, cryptographic identity, RBAC, runaway budget kill-switches, and transparent MCP proxy containment for autonomous TypeScript AI agents.",
+  "name": "@glassbooth/core",
+  "version": "2.0.0",
+  "description": "Glassbooth Core — Transparent runtime containment, cryptographic identity, RBAC, runaway budget kill-switches, and MCP stdio proxy for autonomous TypeScript AI agents.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "bulkhead-mcp-proxy": "./dist/cli/mcp_proxy_cli.js"
+    "glassbooth-mcp-proxy": "./dist/cli/mcp_proxy_cli.js"
   },
   "exports": {
     ".": {
@@ -81,9 +81,11 @@
     "LICENSE"
   ],
   "keywords": [
-    "bulkhead",
+    "glassbooth",
     "agent-security",
     "ai-agents",
+    "mcp",
+    "mcp-proxy",
     "containment",
     "rbac",
     "policy-engine",
@@ -99,10 +101,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Caveman410/bulkhead"
+    "url": "https://github.com/Caveman410/glassbooth"
   },
-  "homepage": "https://github.com/Caveman410/bulkhead#readme",
+  "homepage": "https://github.com/Caveman410/glassbooth#readme",
   "bugs": {
-    "url": "https://github.com/Caveman410/bulkhead/issues"
+    "url": "https://github.com/Caveman410/glassbooth/issues"
   }
 }

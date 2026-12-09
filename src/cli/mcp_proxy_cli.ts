@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 /**
- * BULKHEAD Transparent MCP Stdio Proxy CLI (`bulkhead-mcp-proxy`)
+ * Glassbooth Transparent MCP Stdio Proxy CLI (`glassbooth-mcp-proxy`)
  *
  * Wraps any third-party MCP stdio server in Claude Desktop, Cursor, Claude Code,
  * or Codex CLI with zero changes to the server itself:
  *
- *   BULKHEAD_SECRET=... bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+ *   GLASSBOOTH_SECRET=... glassbooth-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
  */
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { McpProxyMode, McpProxyPolicyConfig } from '../core/mcp_proxy.js';
-import { parseMcpToolLockfile, spawnMcpStdioProxy } from '../core/mcp_proxy.js';
+import { normalizeMcpProxyMode, parseMcpToolLockfile, spawnMcpStdioProxy } from '../core/mcp_proxy.js';
 
 function loadEnvFile(filePath: string): void {
   const abs = resolve(filePath);
@@ -47,18 +47,18 @@ function printUsage(): void {
   process.stderr.write(
     [
       'Usage:',
-      '  bulkhead-mcp-proxy --policy <policy.json> [--env-file <.env>] [--mode enforce|audit] [--emit-policy <out.json>] [--lockfile <tools.lock.json>] [--emit-lockfile <tools.lock.json>] -- <mcp-server-cmd> [args...]',
+      '  glassbooth-mcp-proxy --policy <policy.json> [--env-file <.env>] [--mode enforce|watch|audit] [--emit-policy <out.json>] [--lockfile <tools.lock.json>] [--emit-lockfile <tools.lock.json>] -- <mcp-server-cmd> [args...]',
       '',
       'Flags:',
-      '  --policy, -p <file>     Path to MCP proxy policy JSON',
-      '  --env-file <file>       Load BULKHEAD_SECRET and other vars from a .env file (avoids secrets in IDE JSON)',
-      '  --mode enforce|audit    "enforce" (default) blocks violations; "audit" logs audit_would_block without blocking',
-      '  --emit-policy <file>    Write a discovered starter policy JSON on exit based on observed tool calls',
-      '  --lockfile <file>       Verify tools/list & tools/call against pinned SHA-256 definitions (fail-closed)',
-      '  --emit-lockfile <file>  Write verified SHA-256 tool lockfile JSON on exit for future enforcement',
+      '  --policy, -p <file>          Path to MCP proxy policy JSON',
+      '  --env-file <file>            Load GLASSBOOTH_SECRET and other vars from a .env file (avoids secrets in IDE JSON)',
+      '  --mode enforce|watch|audit   "enforce" (Armed Booth, default) blocks violations; "watch" / "audit" (Clear Glass: OBSERVE ONLY — NOT BLOCKING) logs audit_would_block',
+      '  --emit-policy <file>         Write a discovered starter policy JSON on exit based on observed tool calls',
+      '  --lockfile <file>            Verify tools/list & tools/call against pinned SHA-256 definitions (fail-closed)',
+      '  --emit-lockfile <file>       Write verified SHA-256 tool lockfile JSON on exit for future enforcement',
       '',
       'Required environment (or via --env-file):',
-      '  BULKHEAD_SECRET   HMAC-SHA256 signing secret (min 32 characters)',
+      '  GLASSBOOTH_SECRET   HMAC-SHA256 signing secret (min 32 characters)',
       '',
       'Example policy.json:',
       '  {',
@@ -86,7 +86,7 @@ function main(): void {
   const proxyArgs = argv.slice(0, sepIdx);
   const cmdArgs = argv.slice(sepIdx + 1);
   if (cmdArgs.length === 0) {
-    process.stderr.write('[BULKHEAD] Missing downstream MCP server command after "--".\n');
+    process.stderr.write('[GLASSBOOTH] Missing downstream MCP server command after "--".\n');
     printUsage();
     process.exit(1);
   }
@@ -112,8 +112,8 @@ function main(): void {
       emitLockfilePath = proxyArgs[++i];
     } else if (flag === '--mode' && proxyArgs[i + 1]) {
       const m = proxyArgs[++i];
-      if (m !== 'enforce' && m !== 'audit') {
-        process.stderr.write(`[BULKHEAD] Invalid --mode "${m}". Must be "enforce" or "audit".\n`);
+      if (m !== 'enforce' && m !== 'audit' && m !== 'watch') {
+        process.stderr.write(`[GLASSBOOTH] Invalid --mode "${m}". Must be "enforce", "watch", or "audit".\n`);
         process.exit(1);
       }
       modeOverride = m;
@@ -125,7 +125,7 @@ function main(): void {
   }
 
   if (!policyPath) {
-    process.stderr.write('[BULKHEAD] Missing --policy <policy.json> flag.\n');
+    process.stderr.write('[GLASSBOOTH] Missing --policy <policy.json> flag.\n');
     printUsage();
     process.exit(1);
   }
@@ -134,7 +134,7 @@ function main(): void {
   if (lockfilePath) {
     const absLock = resolve(lockfilePath);
     if (!existsSync(absLock)) {
-      process.stderr.write(`[BULKHEAD] --lockfile not found: ${absLock}\n`);
+      process.stderr.write(`[GLASSBOOTH] --lockfile not found: ${absLock}\n`);
       process.exit(1);
     }
     const lockfile = parseMcpToolLockfile(readFileSync(absLock, 'utf8'));
@@ -143,6 +143,11 @@ function main(): void {
       pinnedTools: lockfile.tools,
       quarantineNewTools: policy.toolPinning?.quarantineNewTools ?? true,
     };
+  }
+
+  const effectiveMode = normalizeMcpProxyMode(modeOverride ?? policy.mode);
+  if (effectiveMode === 'audit') {
+    process.stderr.write('[GLASSBOOTH] Clear Glass mode active (OBSERVE ONLY — NOT BLOCKING)\n');
   }
 
   const [command, ...args] = cmdArgs;
@@ -154,7 +159,7 @@ function main(): void {
     mode: modeOverride,
     onAudit: ev => {
       process.stderr.write(
-        `[BULKHEAD:${ev.outcome.toUpperCase()}] agent=${ev.agent} tool=${ev.operation} reason="${ev.reason}"\n`
+        `[GLASSBOOTH:${ev.outcome.toUpperCase()}] agent=${ev.agent} tool=${ev.operation} reason="${ev.reason}"\n`
       );
     },
   });
@@ -168,10 +173,10 @@ function main(): void {
         const discovered = proxy.engine.buildDiscoveredPolicy();
         writeFileSync(resolve(emitPolicyPath), JSON.stringify(discovered, null, 2) + '\n', 'utf8');
         process.stderr.write(
-          `[BULKHEAD] Wrote discovered policy (${proxy.engine.getObservedTools().length} tools observed) to ${resolve(emitPolicyPath)}\n`
+          `[GLASSBOOTH] Wrote discovered policy (${proxy.engine.getObservedTools().length} tools observed) to ${resolve(emitPolicyPath)}\n`
         );
       } catch (err) {
-        process.stderr.write(`[BULKHEAD] Failed to emit policy: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[GLASSBOOTH] Failed to emit policy: ${err instanceof Error ? err.message : String(err)}\n`);
       }
     }
     if (emitLockfilePath) {
@@ -179,10 +184,10 @@ function main(): void {
         const lockfile = proxy.engine.buildToolLockfile();
         writeFileSync(resolve(emitLockfilePath), JSON.stringify(lockfile, null, 2) + '\n', 'utf8');
         process.stderr.write(
-          `[BULKHEAD] Wrote SHA-256 tool lockfile (${Object.keys(lockfile.tools).length} pinned tools) to ${resolve(emitLockfilePath)}\n`
+          `[GLASSBOOTH] Wrote SHA-256 tool lockfile (${Object.keys(lockfile.tools).length} pinned tools) to ${resolve(emitLockfilePath)}\n`
         );
       } catch (err) {
-        process.stderr.write(`[BULKHEAD] Failed to emit lockfile: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.stderr.write(`[GLASSBOOTH] Failed to emit lockfile: ${err instanceof Error ? err.message : String(err)}\n`);
       }
     }
   };

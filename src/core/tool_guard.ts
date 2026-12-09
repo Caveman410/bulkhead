@@ -1,9 +1,9 @@
 /**
- * BULKHEAD Drop-In Tool Guard — Framework-Agnostic Containment Wrapper
+ * Glassbooth Drop-In Tool Guard — Framework-Agnostic Containment Wrapper
  *
  * Wraps any existing tool handler (MCP server tool, OpenAI function call,
  * Anthropic tool use, Vercel AI SDK `execute`, or custom async function)
- * with deterministic BULKHEAD enforcement:
+ * with deterministic Glassbooth enforcement:
  *  1. Cryptographic identity verification (`verifyAgent`)
  *  2. Hierarchical RBAC permission check (`hasPermission`)
  *  3. Capability manifest policy check (`enforcePolicy`)
@@ -36,7 +36,7 @@ export type GuardBlockCode =
   | 'TOOL_QUARANTINED'
   | 'TOOLS_LIST_CHANGED';
 
-export class BulkheadBlockedError extends Error {
+export class GlassboothBlockedError extends Error {
   readonly code: GuardBlockCode;
   readonly agent: AgentId;
   readonly operation: string;
@@ -54,7 +54,7 @@ export class BulkheadBlockedError extends Error {
     decision?: PolicyDecision;
   }) {
     super(params.message);
-    this.name = 'BulkheadBlockedError';
+    this.name = 'GlassboothBlockedError';
     this.code = params.code;
     this.agent = params.agent;
     this.operation = params.operation;
@@ -96,7 +96,7 @@ export interface AgentGuardOptions {
   /**
    * Optional async bridge called when an operation requires approval.
    * Return `{ approved: true, approvers: ['ops', 'commander'] }` once
-   * human or multi-agent sign-off completes; BULKHEAD still verifies the
+   * human or multi-agent sign-off completes; Glassbooth still verifies the
    * full independent approval chain, cooldowns, and rate limits via `executeApproved()`.
    */
   onApprovalRequired?: (context: ApprovalRequestContext) => Promise<ApprovalResolution>;
@@ -143,7 +143,7 @@ export interface WrapAiSdkToolsOptions {
   /**
    * Opt-in AI SDK v6/v7 bridge: when true, sets `needsApproval: true` on tools
    * whose manifest policy requires approval (without overwriting a caller-provided
-   * `needsApproval` property). Default `false` so BULKHEAD's mid-flight
+   * `needsApproval` property). Default `false` so Glassbooth's mid-flight
    * `onApprovalRequired` pause inside `execute()` continues uninterrupted.
    */
   syncNeedsApproval?: boolean;
@@ -153,7 +153,7 @@ export interface AgentGuard {
   readonly agent: AgentId;
   /** Side-effect-free check returning whether `operation` requires human/chain approval under manifest policy. */
   needsApproval(operation: string): boolean;
-  /** Wrap any sync or async function with BULKHEAD identity, RBAC, and policy gates. */
+  /** Wrap any sync or async function with Glassbooth identity, RBAC, and policy gates. */
   wrap<TArgs extends unknown[], TResult>(
     operation: string,
     fn: (...args: TArgs) => Promise<TResult> | TResult,
@@ -172,7 +172,7 @@ export interface AgentGuard {
 
   /**
    * Wrap a map of Vercel AI SDK tool objects (`{ description, inputSchema | parameters, execute }`),
-   * preserving schemas & metadata while gating every `execute` callback through BULKHEAD.
+   * preserving schemas & metadata while gating every `execute` callback through Glassbooth.
    */
   wrapAiSdkTools<TMap extends Record<string, AiSdkToolLike>>(
     tools: TMap,
@@ -232,7 +232,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
           reason,
           durationMs: Date.now() - start,
         });
-        throw new BulkheadBlockedError({
+        throw new GlassboothBlockedError({
           code: 'IDENTITY_INVALID',
           agent,
           operation,
@@ -255,7 +255,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             reason,
             durationMs: Date.now() - start,
           });
-          throw new BulkheadBlockedError({
+          throw new GlassboothBlockedError({
             code: 'PERMISSION_DENIED',
             agent,
             operation,
@@ -283,7 +283,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
           reason: budgetResult.reason,
           durationMs: Date.now() - start,
         });
-        throw new BulkheadBlockedError({
+        throw new GlassboothBlockedError({
           code: 'BUDGET_EXCEEDED',
           agent,
           operation,
@@ -300,7 +300,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
         // (avoids queueing a human approval that executeApproved() would reject afterward)
         if (!decision.requiresApproval || !decision.approvalChain?.length) {
           const reason = decision.escalatedTo
-            ? `${decision.reason}. Register "${operation}" in "${agent}"'s manifest via registerManifest() or BULKHEAD_POLICY_FILE before invoking.`
+            ? `${decision.reason}. Register "${operation}" in "${agent}"'s manifest via registerManifest() or GLASSBOOTH_POLICY_FILE before invoking.`
             : decision.reason;
           await emitAudit(onAudit, {
             requestId,
@@ -312,7 +312,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             reason,
             durationMs: Date.now() - start,
           });
-          throw new BulkheadBlockedError({
+          throw new GlassboothBlockedError({
             code: 'POLICY_DENIED',
             agent,
             operation,
@@ -337,7 +337,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
               reason: decision.reason,
               durationMs: Date.now() - start,
             });
-            throw new BulkheadBlockedError({
+            throw new GlassboothBlockedError({
               code: 'APPROVAL_REQUIRED',
               agent,
               operation,
@@ -369,7 +369,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
               reason,
               durationMs: Date.now() - start,
             });
-            throw new BulkheadBlockedError({
+            throw new GlassboothBlockedError({
               code: 'APPROVAL_DENIED',
               agent,
               operation,
@@ -396,7 +396,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
             approvers: Array.isArray(candidateApprovers) ? candidateApprovers : [candidateApprovers],
             durationMs: Date.now() - start,
           });
-          throw new BulkheadBlockedError({
+          throw new GlassboothBlockedError({
             code: 'APPROVAL_REJECTED',
             agent,
             operation,
@@ -525,13 +525,13 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
       try {
         return await guarded(input);
       } catch (err) {
-        if (err instanceof BulkheadBlockedError && failMode === 'mcp-error') {
+        if (err instanceof GlassboothBlockedError && failMode === 'mcp-error') {
           return {
             isError: true,
             content: [
               {
                 type: 'text',
-                text: `[BULKHEAD:${err.code}] ${err.message}`,
+                text: `[GLASSBOOTH:${err.code}] ${err.message}`,
               },
             ],
           };

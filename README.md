@@ -1,15 +1,16 @@
-# BULKHEAD
+# Glassbooth Core (`@glassbooth/core`)
 
-[![CI](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml/badge.svg)](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml)
+[![CI](https://github.com/Caveman410/glassbooth/actions/workflows/ci.yml/badge.svg)](https://github.com/Caveman410/glassbooth/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](./package.json)
 [![Node.js >=22](https://img.shields.io/badge/node-%3E%3D22-blue.svg)](./package.json)
 
-> **Compartmentalized security, cryptographic identity, RBAC, and fail-closed containment for autonomous TypeScript AI agents.**
+> **See every tool call. Stop every bad one. Transparent defense-in-depth containment, cryptographic identity, RBAC, and fail-closed MCP proxying for autonomous TypeScript AI agents.**
 
-In naval engineering, bulkheads seal a hull into watertight compartments so a breach in one section cannot sink the ship. **BULKHEAD** (`@bulkhead/agent-security`) applies the same containment principle to multi-agent TypeScript runtimes: every agent is cryptographically authenticated, restricted to an explicit capability manifest, bounded by rank-checked RBAC and multi-approver sign-offs, and automatically sealed off from the fleet if it trips violation thresholds.
+**Glassbooth** (`@glassbooth/core` v2.0.0) puts every autonomous agent inside a clear, observable booth: every agent is cryptographically authenticated, restricted to an explicit capability manifest, bounded by rank-checked RBAC and multi-approver sign-offs, and automatically sealed off from the fleet if it trips violation or runaway-budget thresholds.
 
 - **Zero third-party runtime dependencies** — uses native Node.js 22+ LTS primitives (`node:crypto`, `fetch`, `node:fs`, `node:child_process`).
+- **Clear Glass (`--mode watch` / `--mode audit`) & Armed Booth (`--mode enforce`)** — start in Clear Glass mode (`OBSERVE ONLY — NOT BLOCKING`) to discover tools and pin SHA-256 definitions, then flip to Armed Booth to enforce policies fail-closed.
 - **Custom agent IDs + 6 functional presets** — bring any valid `AgentId` (`billing-bot`, `triage-agent`, etc.) or start immediately with the built-in `commander`, `ops`, `engineer`, `backend`, `design`, and `qa` presets.
 - **Fail-closed containment** — suspended, terminated, or unverified agents are rejected across identity, policy, tool execution, orchestration, and inter-agent messaging.
 
@@ -18,13 +19,13 @@ In naval engineering, bulkheads seal a hull into watertight compartments so a br
 ## Install
 
 ```bash
-npm install github:Caveman410/bulkhead
+npm install github:Caveman410/glassbooth
 ```
 
 Set a signing secret (minimum 32 characters) before initializing agents:
 
 ```bash
-export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+export GLASSBOOTH_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
 ```
 
 ---
@@ -40,9 +41,9 @@ import {
   registerTool,
   executeTool,
   codeExecuteTool,
-} from '@bulkhead/agent-security';
+} from '@glassbooth/core';
 
-// 1. Issue HMAC-SHA256 signed identities (uses BULKHEAD_SECRET env var)
+// 1. Issue HMAC-SHA256 signed identities (uses GLASSBOOTH_SECRET env var)
 initializeAgent('commander');
 initializeAgent('ops');
 initializeAgent('backend');
@@ -68,7 +69,7 @@ console.log(approved.allowed); // true (cooldown & hourly limits still enforced)
 registerTool(codeExecuteTool);
 const result = await executeTool(
   'code_execute',
-  { code: 'console.log(process.env.BULKHEAD_SECRET ?? "scrubbed")', language: 'javascript' },
+  { code: 'console.log(process.env.GLASSBOOTH_SECRET ?? "scrubbed")', language: 'javascript' },
   { agent: 'backend', requestId: 'req-1', startedAt: Date.now() },
 );
 console.log(result.data); // { stdout: 'scrubbed\n', stderr: '', exitCode: 0 }
@@ -78,7 +79,7 @@ console.log(result.data); // { stdout: 'scrubbed\n', stderr: '', exitCode: 0 }
 
 ## Custom Agents
 
-BULKHEAD does not lock you into fixed agent names. Register custom agent roles and manifests at runtime:
+Glassbooth does not lock you into fixed agent names. Register custom agent roles and manifests at runtime:
 
 ```ts
 import {
@@ -86,7 +87,7 @@ import {
   registerRole,
   registerManifest,
   enforcePolicy,
-} from '@bulkhead/agent-security';
+} from '@glassbooth/core';
 
 registerRole({
   agent: 'billing-bot',
@@ -131,38 +132,38 @@ enforcePolicy('billing-bot', 'fetch_invoice'); // { allowed: true, ... }
 
 ## Architecture & Subpath Exports
 
-Import everything from `@bulkhead/agent-security` or pick individual modules:
+Import everything from `@glassbooth/core` or pick individual modules:
 
 | Subpath | Source | Responsibility |
 |---|---|---|
-| `@bulkhead/agent-security` | `src/index.ts` | Full barrel export + `resetAllState()` |
-| `@bulkhead/agent-security/identity` | `src/core/agent_identity.ts` | Constant-time HMAC-SHA256 identity issuance, verification, mutual auth, TTL rotation, suspension/termination, audit trail |
-| `@bulkhead/agent-security/manifest` | `src/core/agent_manifest.ts` | Capability manifests, multi-step independent approval chains, conflict-of-interest checks, cooldowns, hourly rate limits, authorized overrides, real auto-suspension |
-| `@bulkhead/agent-security/roles` | `src/core/agent_roles.ts` | Hierarchical RBAC, downward-only delegation, rank-checked temporary grants, skill routing, workload tracking |
-| `@bulkhead/agent-security/orchestrator` | `src/core/orchestrator.ts` | Sequential/parallel/pipeline/race/conditional workflows, explicit `task.approvedBy`, circuit breakers, mutually verified messaging, trace spans, checkpoints |
-| `@bulkhead/agent-security/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge & budget checks |
-| `@bulkhead/agent-security/budget` | `src/core/budget_guard.ts` | Per-agent call-burst caps, hourly/daily USD spend limits, identical-call loop detector, and automatic compartment sealing on breach |
-| `@bulkhead/agent-security/mcp-proxy` | `src/core/mcp_proxy.ts` | Zero-code-change transparent JSON-RPC 2.0 MCP stdio proxy (`bulkhead-mcp-proxy` CLI + programmatic API) with policy globs, budget kill-switch, and scrubbed child env |
-| `@bulkhead/agent-security/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 12 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
-| `@bulkhead/agent-security/plugins` | `src/plugins/plugin_registry.ts` | Dynamic plugin lifecycle, dependency/conflict resolution, before/after/error hooks, auto-disable on repeated errors |
-| `@bulkhead/agent-security/extensions` | `src/extensions/extension_manager.ts` | Versioned feature packs with config schema validation, dependency ordering, and automatic rollback on failed upgrades |
-| `@bulkhead/agent-security/agents` | `src/agents/index.ts` | Production `RESTAgent` (auth strategies, retry, cache, rate limit, batching) and `CodexAgent` (multi-provider LLM + static code analyzer) |
+| `@glassbooth/core` | `src/index.ts` | Full barrel export + `resetAllState()` |
+| `@glassbooth/core/identity` | `src/core/agent_identity.ts` | Constant-time HMAC-SHA256 identity issuance, verification, mutual auth, TTL rotation, suspension/termination, audit trail |
+| `@glassbooth/core/manifest` | `src/core/agent_manifest.ts` | Capability manifests, multi-step independent approval chains, conflict-of-interest checks, cooldowns, hourly rate limits, authorized overrides, real auto-suspension |
+| `@glassbooth/core/roles` | `src/core/agent_roles.ts` | Hierarchical RBAC, downward-only delegation, rank-checked temporary grants, skill routing, workload tracking |
+| `@glassbooth/core/orchestrator` | `src/core/orchestrator.ts` | Sequential/parallel/pipeline/race/conditional workflows, explicit `task.approvedBy`, circuit breakers, mutually verified messaging, trace spans, checkpoints |
+| `@glassbooth/core/guard` | `src/core/tool_guard.ts` | Drop-in `createAgentGuard()` wrapper for MCP servers, OpenAI/Anthropic function calls, and Vercel AI SDK tools with async human-in-the-loop approval bridge & budget checks |
+| `@glassbooth/core/budget` | `src/core/budget_guard.ts` | Per-agent call-burst caps, hourly/daily USD spend limits, identical-call loop detector, and automatic compartment sealing on breach |
+| `@glassbooth/core/mcp-proxy` | `src/core/mcp_proxy.ts` | Zero-code-change transparent JSON-RPC 2.0 MCP stdio proxy (`glassbooth-mcp-proxy` CLI + programmatic API) with policy globs, budget kill-switch, and scrubbed child env |
+| `@glassbooth/core/tools` | `src/tools/index.ts` | Identity-, permission-, and schema-gated tool execution + 12 built-in tools with secret-scrubbed subprocesses and injectable `DatabaseAdapter` |
+| `@glassbooth/core/plugins` | `src/plugins/plugin_registry.ts` | Dynamic plugin lifecycle, dependency/conflict resolution, before/after/error hooks, auto-disable on repeated errors |
+| `@glassbooth/core/extensions` | `src/extensions/extension_manager.ts` | Versioned feature packs with config schema validation, dependency ordering, and automatic rollback on failed upgrades |
+| `@glassbooth/core/agents` | `src/agents/index.ts` | Production `RESTAgent` (auth strategies, retry, cache, rate limit, batching) and `CodexAgent` (multi-provider LLM + static code analyzer) |
 
 ---
 
 ## Transparent MCP Proxy — Zero Code Changes to Third-Party MCP Servers
 
-Put BULKHEAD in front of **any existing third-party MCP stdio server** (Postgres MCP, Stripe MCP, GitHub MCP inside Claude Desktop, Cursor, Claude Code, or Codex CLI) without touching the server's code:
+Put Glassbooth in front of **any existing third-party MCP stdio server** (Postgres MCP, Stripe MCP, GitHub MCP inside Claude Desktop, Cursor, Claude Code, or Codex CLI) without touching the server's code:
 
 ```bash
-export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
-npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --policy ./policy.json --lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
+export GLASSBOOTH_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
+npx --yes --package=github:Caveman410/glassbooth glassbooth-mcp-proxy --policy ./policy.json --lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
-Want to discover every tool a server exposes and pin clean SHA-256 definitions before enforcing? Run in **audit mode** (`--mode audit --emit-policy ./discovered.policy.json --emit-lockfile ./tools.lock.json`) — BULKHEAD logs `audit_would_block` events without blocking or auto-sealing, escalates untrusted `destructiveHint` / `openWorldHint` annotations to `requireApproval` (`readOnlyHint` never relaxes rules), and emits both a starter policy and SHA-256 tool lockfile on exit:
+Want to discover every tool a server exposes and pin clean SHA-256 definitions before enforcing? Run in **Clear Glass mode** (`--mode watch` or `--mode audit` — **OBSERVE ONLY — NOT BLOCKING**). Glassbooth logs `audit_would_block` events without blocking or auto-sealing, escalates untrusted `destructiveHint` / `openWorldHint` annotations to `requireApproval` (`readOnlyHint` never relaxes rules), and emits both a starter policy and SHA-256 tool lockfile on exit:
 
 ```bash
-npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --env-file ./.env --policy ./policy.json --mode audit --emit-policy ./discovered.policy.json --emit-lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
+npx --yes --package=github:Caveman410/glassbooth glassbooth-mcp-proxy --env-file ./.env --policy ./policy.json --mode watch --emit-policy ./discovered.policy.json --emit-lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
 Example `policy.json`:
@@ -186,7 +187,7 @@ Example `policy.json`:
 }
 ```
 
-Every `tools/call` and `tools/list` JSON-RPC frame is inspected in-path: invisible Unicode tag/bidi/zero-width smuggling and mutated tool definitions ("rug-pulls") are stripped from `tools/list` and quarantined automatically (`TOOL_POISONING_DETECTED` / `TOOL_DRIFT_DETECTED`), `BULKHEAD_SECRET` is always stripped from child env, and runaway loops or spend breaches seal the compartment.
+Every `tools/call` and `tools/list` JSON-RPC frame is inspected in-path: invisible Unicode tag/bidi/zero-width smuggling and mutated tool definitions ("rug-pulls") are stripped from `tools/list` and quarantined automatically (`TOOL_POISONING_DETECTED` / `TOOL_DRIFT_DETECTED`), `GLASSBOOTH_*` secrets are always stripped from child env, and runaway loops or spend breaches seal the compartment.
 
 ---
 
@@ -195,7 +196,7 @@ Every `tools/call` and `tools/list` JSON-RPC frame is inspected in-path: invisib
 Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK v5–v7 `{ description, inputSchema, execute }` tool object (also backward-compatible with v3/v4 `parameters`) without rewriting your agent stack:
 
 ```ts
-import { initializeAgent, setAgentBudget, createAgentGuard, evaluatePolicyDryRun } from '@bulkhead/agent-security';
+import { initializeAgent, setAgentBudget, createAgentGuard, evaluatePolicyDryRun } from '@glassbooth/core';
 
 initializeAgent('backend');
 setAgentBudget('backend', {
@@ -208,7 +209,7 @@ setAgentBudget('backend', {
 const guard = createAgentGuard({
   agent: 'backend',
   onApprovalRequired: async ({ operation, approvalChain }) => {
-    // Wire to Slack, Discord, CLI prompt, or BULKHEAD Pro Control Deck
+    // Wire to Slack, Discord, CLI prompt, or Glassbooth Pro Control Deck (Glass Knock)
     return { approved: true, approvers: approvalChain };
   },
 });
@@ -225,24 +226,24 @@ await safeTools.drop_database('sessions');  // pauses -> runs onApprovalRequired
 const preview = evaluatePolicyDryRun('backend', 'drop_database');
 ```
 
-For Vercel AI SDK v5–v7 tool objects, call `guard.wrapAiSdkTools({ query_database: { description: '...', inputSchema: schema, execute: async (input) => ... } })` (or pass `{ syncNeedsApproval: true }` as the 3rd arg / call `guard.needsApproval(op)` for AI SDK v6/v7 `needsApproval` integration) while gating `execute`. For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
+For Vercel AI SDK v5–v7 tool objects, call `guard.wrapAiSdkTools({ query_database: { description: '...', inputSchema: schema, execute: async (input) => ... } })` (or pass `{ syncNeedsApproval: true }` as the 3rd arg / call `guard.needsApproval(op)` for AI SDK v6/v7 `needsApproval` integration) while gating `execute`. For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[GLASSBOOTH:...] ...' }] }` responses instead of crashing the transport.
 
 ---
 
 ## OWASP Top 10 for Agentic Applications (2026) — Honest Coverage Matrix
 
-| OWASP ID | Risk | BULKHEAD Coverage | Mechanism / Honest Boundary |
+| OWASP ID | Risk | Glassbooth Coverage | Mechanism / Honest Boundary |
 |---|---|---|---|
 | **ASI01** | Agent Goal Hijack | **Blast-Radius Containment** | Cannot stop prompt injection inside the LLM, but blocks hijacked plans from invoking out-of-manifest or unapproved destructive actions in code. |
 | **ASI02** | Tool Misuse & Exploitation | **Enforced in Code** | Capability manifests, three-gate `executeTool()`, schema validation, transparent MCP stdio proxy, and per-agent budget/loop caps. |
 | **ASI03** | Identity & Privilege Abuse | **Enforced in Code** | Constant-time HMAC-SHA256 identity (`timingSafeEqual`), TTL key rotation, `structuredClone` isolation, downward-only RBAC, rank-checked grants & overrides. |
 | **ASI04** | Agentic Supply Chain Vulnerabilities | **Partial** | Zero third-party runtime deps eliminates transitive npm risk; transparent MCP proxy pins canonical SHA-256 `tools/list` hashes (`--lockfile`), detects invisible-Unicode poisoning, and quarantines mid-session rug-pulls; versioned extension rollback. (Does not perform SBOM attestation.) |
 | **ASI05** | Unexpected Code Execution (RCE) | **Partial (See Non-Goals)** | `code_execute` & local CLI avoid shell interpolation (`execFileSync`) and scrub secrets via `buildScrubbedEnv()`, **but require OS/container sandboxing for untrusted code.** |
-| **ASI06** | Memory & Context Poisoning | **Out of Scope (App Layer)** | Vector/memory validation lives in your app; BULKHEAD still bounds downstream tool execution even if memory is tainted. |
+| **ASI06** | Memory & Context Poisoning | **Out of Scope (App Layer)** | Vector/memory validation lives in your app; Glassbooth still bounds downstream tool execution even if memory is tainted. |
 | **ASI07** | Insecure Inter-Agent Communication | **Enforced in Code** | `Orchestrator.sendMessage()` enforces `verifyMutual()` cryptographic verification on both sender and recipient before delivery. |
 | **ASI08** | Cascading Failures | **Enforced in Code** | Per-agent circuit breakers, call-burst & spend kill-switches, and cross-layer auto-suspension sealing compromised compartments. |
-| **ASI09** | Human-Agent Trust Exploitation | **Enforced in Code** | Multi-step independent approval chains (`executeApproved`), hard self-approval block, no silent orchestrator auto-approval, and HMAC-signed 1-click Slack/Discord approvals in BULKHEAD Pro. |
-| **ASI10** | Rogue Agents | **Enforced in Code** | Automatic compartment suspension on repeated out-of-manifest probes or budget/loop breaches (+ restart-safe SQLite sealing & 1-click kill-switch in BULKHEAD Pro). |
+| **ASI09** | Human-Agent Trust Exploitation | **Enforced in Code** | Multi-step independent approval chains (`executeApproved`), hard self-approval block, no silent orchestrator auto-approval, and HMAC-signed Glass Knock Slack/Discord approvals in Glassbooth Pro. |
+| **ASI10** | Rogue Agents | **Enforced in Code** | Automatic compartment suspension on repeated out-of-manifest probes or budget/loop breaches (+ restart-safe SQLite sealing & 1-click kill-switch in Glassbooth Pro). |
 
 ---
 
@@ -253,13 +254,13 @@ For Vercel AI SDK v5–v7 tool objects, call `guard.wrapAiSdkTools({ query_datab
 3. **Authorized Overrides Only** — `grantOverride()` verifies the granter's active identity and requires either `admin` permission or `(granter !== target && hasPermission(granter, 'approve') && granterLevel > targetLevel)`. Unauthorized callers throw and record a violation.
 4. **No Silent Orchestrator Auto-Approval** — `Orchestrator` never auto-approves restricted operations using `workflow.initiatedBy`; callers must explicitly pass `task.approvedBy`.
 5. **Three-Gate Tool Execution** — `executeTool()` enforces `verifyAgent()`, `hasPermission()` for every `requiredPermissions` entry, and `validateInput()` before invoking any tool.
-6. **Secret Scrubbing & Fail-Closed DB Tools** — Subprocess execution (`codeExecuteTool`, `CodexAgent`, and `spawnMcpStdioProxy`) avoids shell interpolation and strips `BULKHEAD_SECRET` and common secret/token/password/API-key variables. `databaseQueryTool` and `databaseMutateTool` fail closed until a real `DatabaseAdapter` is injected via `setDatabaseAdapter()`.
+6. **Secret Scrubbing & Fail-Closed DB Tools** — Subprocess execution (`codeExecuteTool`, `CodexAgent`, and `spawnMcpStdioProxy`) avoids shell interpolation and strips `GLASSBOOTH_*` secrets and common secret/token/password/API-key variables. `databaseQueryTool` and `databaseMutateTool` fail closed until a real `DatabaseAdapter` is injected via `setDatabaseAdapter()`.
 
 ---
 
 ## Security Scope & Non-Goals
 
-BULKHEAD is an **in-process TypeScript security and containment library** (plus a stdio MCP proxy), not an OS kernel or hardware sandbox:
+Glassbooth is an **in-process TypeScript defense-in-depth security and containment library** (plus a stdio MCP proxy), not an OS kernel or hardware sandbox:
 
 - **In-process trust boundary:** Because state lives in Node.js memory, callers running arbitrary untrusted code in the same V8 isolate could bypass in-process guards unless isolated in a separate worker, container, or VM.
 - **Subprocess execution (`code_execute`):** Scrubs sensitive environment variables, avoids shell interpolation, and enforces timeouts and buffer caps, **but is not an OS/container sandbox** — it does not restrict filesystem or network syscalls. Pair with containers, gVisor, Firecracker, or nsjail when executing untrusted code.
@@ -267,13 +268,13 @@ BULKHEAD is an **in-process TypeScript security and containment library** (plus 
 
 ---
 
-## Need Persistent Audit Trails, Slack/Discord Approvals & a Control Deck UI?
+## Need Persistent Audit Trails, Glass Knock Approvals & a Control Deck UI?
 
-The core `@bulkhead/agent-security` library is 100% free and MIT-licensed forever. If you want the complete self-hosted production control plane on top of BULKHEAD, **BULKHEAD Pro** adds:
+The core `@glassbooth/core` library is 100% free and MIT-licensed forever. If you want the complete self-hosted production control plane on top of Glassbooth Core, **Glassbooth Pro** adds:
 
 - **Self-Hosted Control Deck UI** — live fleet status, 1-click **Seal Compartment** kill-switch, live per-agent **Budget & Loop Cap Editor**, zero-side-effect **Policy Dry-Run Tester**, and **Webhook Health & Self-Test** streamed via SSE
 - **1-Command Setup & Cross-Process Multi-MCP Sync** — `npm run init`, `npm run doctor`, secret-safe `--env-file` IDE configs (Claude Desktop, Cursor, Claude Code, Codex), and shared SQLite WAL sync across multiple wrapped MCP servers
-- **Signed Slack, Discord & Webhook Approvals** — pause high-risk tool calls & **transparent MCP proxy calls** mid-flight, retry transient webhook failures, and resume via unfurler-safe HMAC-signed one-time links
+- **Glass Knock Signed Approvals (Slack, Discord & Webhooks)** — pause high-risk tool calls & **transparent MCP proxy calls** mid-flight with Nutrition Label payloads (`payloadSha256`, tool name, summary), retry transient webhook failures, and resume via unfurler-safe HMAC-signed one-time links
 - **Restart-Safe SQLite WAL Persistence & Production Ops Kit** — re-seals suspended agents and restores budget caps on boot, streams RFC-4180 CSV/NDJSON/JSON exports, and ships Caddy, Nginx, Cloudflare Tunnel, systemd, and Docker Compose configs
 
 ---

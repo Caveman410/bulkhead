@@ -1,7 +1,7 @@
 /**
- * BULKHEAD REST Agent — Production HTTP/API Client Agent
+ * Glassbooth REST Agent — Production HTTP/API Client Agent
  *
- * Handles HTTP/API interactions for the BULKHEAD platform:
+ * Handles HTTP/API interactions for the Glassbooth platform:
  *  - Dynamic API client with auth strategies (Bearer, API Key, OAuth2, Basic)
  *  - Request/response interceptor pipeline
  *  - Automatic retry with exponential backoff
@@ -249,7 +249,7 @@ export class RESTAgent {
       defaultHeaders: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
-        'User-Agent': 'BULKHEAD-REST-Agent/1.0',
+        'User-Agent': 'Glassbooth-REST-Agent/2.0',
         ...config.defaultHeaders,
       },
       timeout: config.timeout ?? 30_000,

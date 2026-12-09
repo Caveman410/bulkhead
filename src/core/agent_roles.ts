@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Agent Roles — Configurable RBAC, Skills & Workload Routing
+ * Glassbooth Agent Roles — Configurable RBAC, Skills & Workload Routing
  *
  * Ships with 6 clean functional default presets (commander, ops, engineer,
  * backend, design, qa) while allowing callers to register arbitrary custom

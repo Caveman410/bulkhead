@@ -1,10 +1,10 @@
 /**
- * BULKHEAD Budget & Runaway Loop Guard
+ * Glassbooth Budget & Runaway Loop Guard
  *
  * Enforces deterministic call-burst, spend-cap, and identical-call loop limits
  * per agent. Supports canonical argument hashing (cycle/depth-safe), rolling
  * 24-hour usage tracking, state export/hydration for persistent stores (e.g.
- * BULKHEAD Pro SQLite), and automatic compartment sealing via `suspendAgent()`.
+ * Glassbooth Pro SQLite), and automatic compartment sealing via `suspendAgent()`.
  */
 
 import type { AgentId } from './agent_identity.js';

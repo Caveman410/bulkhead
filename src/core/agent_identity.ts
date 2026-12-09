@@ -1,11 +1,11 @@
 /**
- * BULKHEAD Agent Identity System
+ * Glassbooth Agent Identity System
  *
  * Cryptographic agent identity, compartmentalized lifecycle management,
  * key rotation, mutual verification, and ring-buffered audit logging.
  *
  * Security controls:
- *  - Requires BULKHEAD_SECRET environment variable (minimum 32 characters)
+ *  - Requires GLASSBOOTH_SECRET environment variable (minimum 32 characters)
  *  - HMAC-SHA256 signatures verified via crypto.timingSafeEqual
  *  - Defensive copies returned to callers so internal registry state cannot be mutated
  *  - Strict agent ID validation and lifecycle state transitions
@@ -90,10 +90,10 @@ function assertValidAgentId(name: AgentId): void {
 }
 
 function getSecret(): string {
-  const secret = process.env.BULKHEAD_SECRET;
+  const secret = process.env.GLASSBOOTH_SECRET;
   if (!secret || secret.length < 32) {
     throw new Error(
-      'BULKHEAD_SECRET environment variable must be set (min 32 characters). ' +
+      'GLASSBOOTH_SECRET environment variable must be set (min 32 characters). ' +
       'Generate one with: node -e "console.log(require(\'crypto\').randomBytes(64).toString(\'hex\'))"'
     );
   }

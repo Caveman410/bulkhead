@@ -1,5 +1,5 @@
 /**
- * BULKHEAD — Compartmentalized Security & Containment Layer for Autonomous AI Agents
+ * Glassbooth Core — Transparent Security & Containment Layer for Autonomous AI Agents
  *
  * Barrel entry point exposing identity, policy enforcement, RBAC, orchestration,
  * drop-in tool guards, budget/loop kill-switches, transparent MCP stdio proxy,
@@ -28,7 +28,7 @@ import { resetPluginState } from './plugins/plugin_registry.js';
 import { resetExtensionState } from './extensions/extension_manager.js';
 
 /**
- * Reset all in-memory BULKHEAD registries (identity, policy, roles, budgets,
+ * Reset all in-memory Glassbooth registries (identity, policy, roles, budgets,
  * tools, database adapter, plugins, and extensions). Useful for test isolation.
  */
 export function resetAllState(): void {

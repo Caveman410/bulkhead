@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Tool Registry — Guarded Tool Execution with Identity, RBAC & Schema Gates
+ * Glassbooth Tool Registry — Guarded Tool Execution with Identity, RBAC & Schema Gates
  *
  * Every executeTool() invocation enforces three deterministic gates BEFORE running:
  *  1. Cryptographic identity verification via verifyAgent(context.agent)

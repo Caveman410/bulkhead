@@ -38,23 +38,23 @@ jobs:
 
       - name: Smoke-test all 12 compiled package.json subpath exports
         env:
-          BULKHEAD_SECRET: ci-smoke-test-secret-key-at-least-32-characters-long-0123456789
+          GLASSBOOTH_SECRET: ci-smoke-test-secret-key-at-least-32-characters-long-0123456789
         run: |
           node --input-type=module -e "
             import assert from 'node:assert/strict';
             for (const p of [
-              '@bulkhead/agent-security',
-              '@bulkhead/agent-security/identity',
-              '@bulkhead/agent-security/manifest',
-              '@bulkhead/agent-security/roles',
-              '@bulkhead/agent-security/orchestrator',
-              '@bulkhead/agent-security/guard',
-              '@bulkhead/agent-security/budget',
-              '@bulkhead/agent-security/mcp-proxy',
-              '@bulkhead/agent-security/tools',
-              '@bulkhead/agent-security/plugins',
-              '@bulkhead/agent-security/extensions',
-              '@bulkhead/agent-security/agents',
+              '@glassbooth/core',
+              '@glassbooth/core/identity',
+              '@glassbooth/core/manifest',
+              '@glassbooth/core/roles',
+              '@glassbooth/core/orchestrator',
+              '@glassbooth/core/guard',
+              '@glassbooth/core/budget',
+              '@glassbooth/core/mcp-proxy',
+              '@glassbooth/core/tools',
+              '@glassbooth/core/plugins',
+              '@glassbooth/core/extensions',
+              '@glassbooth/core/agents',
             ]) {
               const mod = await import(p);
               assert.ok(Object.keys(mod).length > 0, 'Empty subpath: ' + p);

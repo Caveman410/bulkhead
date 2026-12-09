@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Built-in Tools
+ * Glassbooth Built-in Tools
  *
  * Standard tool definitions with secret-scrubbed subprocess execution and
  * pluggable database adapters (failing closed if no DB driver is configured).
@@ -16,7 +16,7 @@ const SENSITIVE_ENV_PATTERN =
 /**
  * Return a copy of `sourceEnv` with host secrets scrubbed, then merge explicit
  * non-secret overrides if provided. Prevents host credentials (including
- * BULKHEAD_SECRET) from leaking into child processes.
+ * GLASSBOOTH_SECRET and GLASSBOOTH_* tokens/secrets) from leaking into child processes.
  */
 export function buildScrubbedEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
@@ -26,11 +26,12 @@ export function buildScrubbedEnv(
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (value === undefined) continue;
     if (SENSITIVE_ENV_PATTERN.test(key)) continue;
+    if (/^GLASSBOOTH_/i.test(key)) continue;
     clean[key] = value;
   }
   if (extraEnv) {
     for (const [key, value] of Object.entries(extraEnv)) {
-      if (key === 'BULKHEAD_SECRET') continue;
+      if (key === 'GLASSBOOTH_SECRET' || /^GLASSBOOTH_.*(SECRET|TOKEN|KEY|PASSWORD|AUTH)/i.test(key)) continue;
       clean[key] = value;
     }
   }
@@ -83,7 +84,7 @@ export const httpRequestTool: ToolDefinition<HttpRequestInput, HttpResponse> = {
         method: input.method,
         headers: {
           'Content-Type': 'application/json',
-          'User-Agent': 'BULKHEAD-Agent/1.0',
+          'User-Agent': 'Glassbooth-Agent/2.0',
           ...input.headers,
         },
         body: input.body ? JSON.stringify(input.body) : undefined,
@@ -292,7 +293,7 @@ export const codeExecuteTool: ToolDefinition<CodeExecInput, CodeExecResult> = {
     const { tmpdir } = await import('os');
 
     const ext = input.language === 'typescript' ? '.ts' : '.js';
-    const tmpFile = join(tmpdir(), `bulkhead-exec-${randomUUID()}${ext}`);
+    const tmpFile = join(tmpdir(), `glassbooth-exec-${randomUUID()}${ext}`);
     const start = Date.now();
 
     try {

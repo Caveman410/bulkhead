@@ -1,5 +1,5 @@
 /**
- * BULKHEAD Extension Manager — Hot-loadable capability extensions
+ * Glassbooth Extension Manager — Hot-loadable capability extensions
  *
  * Extensions bundle multiple plugins, tools, and validated configuration
  * into cohesive feature packs with versioned upgrades and automatic rollback.
@@ -34,7 +34,7 @@ export interface ExtensionManifest {
   homepage?: string;
   repository?: string;
   compatibility: {
-    bulkheadVersion: string;
+    glassboothVersion: string;
     requiredExtensions?: string[];
     optionalExtensions?: string[];
   };
@@ -478,11 +478,11 @@ export function createOllamaExtension(config: {
       version: '1.0.0',
       displayName: 'Ollama Local AI',
       description: 'Run AI models locally via Ollama for code generation, analysis, and chat',
-      author: 'BULKHEAD',
+      author: 'Glassbooth',
       license: 'MIT',
       category: 'ai-provider',
       tags: ['ai', 'llm', 'local', 'ollama', 'free'],
-      compatibility: { bulkheadVersion: '>=1.0.0' },
+      compatibility: { glassboothVersion: '>=2.0.0' },
       configSchema: [
         { name: 'baseUrl', type: 'string', required: false, description: 'Ollama API base URL', default: 'http://localhost:11434' },
         { name: 'model', type: 'string', required: false, description: 'Default model name', default: 'hermes3' },
@@ -505,11 +505,11 @@ export function createOpenRouterExtension(config: {
       version: '1.0.0',
       displayName: 'OpenRouter AI',
       description: 'Access 200+ AI models via OpenRouter including free options (DeepSeek, Llama, Qwen)',
-      author: 'BULKHEAD',
+      author: 'Glassbooth',
       license: 'MIT',
       category: 'ai-provider',
       tags: ['ai', 'llm', 'cloud', 'openrouter', 'multi-model'],
-      compatibility: { bulkheadVersion: '>=1.0.0' },
+      compatibility: { glassboothVersion: '>=2.0.0' },
       configSchema: [
         { name: 'apiKey', type: 'secret', required: true, description: 'OpenRouter API key' },
         { name: 'model', type: 'string', required: false, description: 'Default model', default: 'deepseek/deepseek-r1:free' },
@@ -525,15 +525,15 @@ export function createOpenRouterExtension(config: {
 export function createMonitoringExtension(): ExtensionDefinition {
   return {
     manifest: {
-      name: 'bulkhead-monitoring',
+      name: 'glassbooth-monitoring',
       version: '1.0.0',
-      displayName: 'BULKHEAD Health Monitor',
+      displayName: 'Glassbooth Health Monitor',
       description: 'Real-time agent health monitoring, alerting, and performance telemetry',
-      author: 'BULKHEAD',
+      author: 'Glassbooth',
       license: 'MIT',
       category: 'monitoring',
       tags: ['monitoring', 'health', 'alerts', 'performance'],
-      compatibility: { bulkheadVersion: '>=1.0.0' },
+      compatibility: { glassboothVersion: '>=2.0.0' },
       configSchema: [
         { name: 'healthCheckIntervalMs', type: 'number', required: false, description: 'Health check interval', default: 30000 },
         { name: 'alertWebhookUrl', type: 'string', required: false, description: 'Webhook URL for alerts' },

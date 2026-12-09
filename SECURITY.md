@@ -4,14 +4,14 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.x` | Yes |
+| `2.x` | Yes |
 
 ## Reporting a Vulnerability
 
-If you discover a security bypass, containment escape, signature verification flaw, or dependency issue in **BULKHEAD** (`@bulkhead/agent-security`):
+If you discover a security bypass, containment escape, signature verification flaw, or dependency issue in **Glassbooth** (`@glassbooth/core`):
 
 1. **Do not open a public issue** with an unpatched exploit.
-2. Email **chris.cave410@gmail.com** with subject `[BULKHEAD SECURITY]` and include:
+2. Email **chris.cave410@gmail.com** with subject `[GLASSBOOTH SECURITY]` and include:
    - Affected file/function and version
    - Minimal reproduction script or Vitest case
    - Expected vs. actual containment behavior
@@ -20,5 +20,5 @@ If you discover a security bypass, containment escape, signature verification fl
 ## Out-of-Scope / Threat Model Boundaries
 
 Please review the **Security Scope & Non-Goals** section of [`README.md`](./README.md):
-- BULKHEAD is an in-process TypeScript library; arbitrary untrusted code executing inside the same V8 isolate requires OS/container/VM isolation.
+- Glassbooth is an in-process TypeScript defense-in-depth library (plus a stdio MCP proxy); arbitrary untrusted code executing inside the same V8 isolate requires OS/container/VM isolation.
 - `code_execute` scrubs secret environment variables and avoids shell interpolation, but is not an OS/kernel sandbox.
