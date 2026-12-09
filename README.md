@@ -3,13 +3,13 @@
 [![CI](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml/badge.svg)](https://github.com/Caveman410/bulkhead/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)](./package.json)
-[![Node.js >=20](https://img.shields.io/badge/node-%3E%3D20-blue.svg)](./package.json)
+[![Node.js >=22](https://img.shields.io/badge/node-%3E%3D22-blue.svg)](./package.json)
 
 > **Compartmentalized security, cryptographic identity, RBAC, and fail-closed containment for autonomous TypeScript AI agents.**
 
 In naval engineering, bulkheads seal a hull into watertight compartments so a breach in one section cannot sink the ship. **BULKHEAD** (`@bulkhead/agent-security`) applies the same containment principle to multi-agent TypeScript runtimes: every agent is cryptographically authenticated, restricted to an explicit capability manifest, bounded by rank-checked RBAC and multi-approver sign-offs, and automatically sealed off from the fleet if it trips violation thresholds.
 
-- **Zero third-party runtime dependencies** — uses native Node.js 20+ primitives (`node:crypto`, `fetch`, `node:fs`, `node:child_process`).
+- **Zero third-party runtime dependencies** — uses native Node.js 22+ LTS primitives (`node:crypto`, `fetch`, `node:fs`, `node:child_process`).
 - **Custom agent IDs + 6 functional presets** — bring any valid `AgentId` (`billing-bot`, `triage-agent`, etc.) or start immediately with the built-in `commander`, `ops`, `engineer`, `backend`, `design`, and `qa` presets.
 - **Fail-closed containment** — suspended, terminated, or unverified agents are rejected across identity, policy, tool execution, orchestration, and inter-agent messaging.
 
@@ -156,13 +156,13 @@ Put BULKHEAD in front of **any existing third-party MCP stdio server** (Postgres
 
 ```bash
 export BULKHEAD_SECRET="$(node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))")"
-npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --policy ./policy.json -- npx -y @modelcontextprotocol/server-postgres
+npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --policy ./policy.json --lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
-Want to discover every tool a server calls before enforcing? Run in **audit mode** (`--mode audit --emit-policy ./discovered.policy.json`) — BULKHEAD logs `audit_would_block` events without blocking or auto-sealing, and emits a starter policy file on exit:
+Want to discover every tool a server exposes and pin clean SHA-256 definitions before enforcing? Run in **audit mode** (`--mode audit --emit-policy ./discovered.policy.json --emit-lockfile ./tools.lock.json`) — BULKHEAD logs `audit_would_block` events without blocking or auto-sealing, escalates untrusted `destructiveHint` / `openWorldHint` annotations to `requireApproval` (`readOnlyHint` never relaxes rules), and emits both a starter policy and SHA-256 tool lockfile on exit:
 
 ```bash
-npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --env-file ./.env --policy ./policy.json --mode audit --emit-policy ./discovered.policy.json -- npx -y @modelcontextprotocol/server-postgres
+npx --yes --package=github:Caveman410/bulkhead bulkhead-mcp-proxy --env-file ./.env --policy ./policy.json --mode audit --emit-policy ./discovered.policy.json --emit-lockfile ./tools.lock.json -- npx -y @modelcontextprotocol/server-postgres
 ```
 
 Example `policy.json`:
@@ -186,13 +186,13 @@ Example `policy.json`:
 }
 ```
 
-Every `tools/call` JSON-RPC request is intercepted before reaching the downstream MCP server; `BULKHEAD_SECRET` is always stripped from the child process environment; and runaway loops or spend breaches automatically seal the agent compartment.
+Every `tools/call` and `tools/list` JSON-RPC frame is inspected in-path: invisible Unicode tag/bidi/zero-width smuggling and mutated tool definitions ("rug-pulls") are stripped from `tools/list` and quarantined automatically (`TOOL_POISONING_DETECTED` / `TOOL_DRIFT_DETECTED`), `BULKHEAD_SECRET` is always stripped from child env, and runaway loops or spend breaches seal the compartment.
 
 ---
 
 ## Drop-In MCP & AI SDK Tool Guard (5 Lines)
 
-Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK `{ description, parameters, execute }` tool object without rewriting your agent stack:
+Wrap any existing MCP server tool, OpenAI/Anthropic function handler, or Vercel AI SDK v5–v7 `{ description, inputSchema, execute }` tool object (also backward-compatible with v3/v4 `parameters`) without rewriting your agent stack:
 
 ```ts
 import { initializeAgent, setAgentBudget, createAgentGuard, evaluatePolicyDryRun } from '@bulkhead/agent-security';
@@ -225,7 +225,7 @@ await safeTools.drop_database('sessions');  // pauses -> runs onApprovalRequired
 const preview = evaluatePolicyDryRun('backend', 'drop_database');
 ```
 
-For Vercel AI SDK tool objects, call `guard.wrapAiSdkTools({ query_database: { description: '...', parameters: schema, execute: async (input) => ... } })` to keep every schema and metadata field intact while gating `execute`. For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
+For Vercel AI SDK v5–v7 tool objects, call `guard.wrapAiSdkTools({ query_database: { description: '...', inputSchema: schema, execute: async (input) => ... } })` (or pass `{ syncNeedsApproval: true }` as the 3rd arg / call `guard.needsApproval(op)` for AI SDK v6/v7 `needsApproval` integration) while gating `execute`. For MCP servers, use `guard.wrapMcpHandler('drop_database', handler)` to return structured `{ isError: true, content: [{ type: 'text', text: '[BULKHEAD:...] ...' }] }` responses instead of crashing the transport.
 
 ---
 
@@ -236,7 +236,7 @@ For Vercel AI SDK tool objects, call `guard.wrapAiSdkTools({ query_database: { d
 | **ASI01** | Agent Goal Hijack | **Blast-Radius Containment** | Cannot stop prompt injection inside the LLM, but blocks hijacked plans from invoking out-of-manifest or unapproved destructive actions in code. |
 | **ASI02** | Tool Misuse & Exploitation | **Enforced in Code** | Capability manifests, three-gate `executeTool()`, schema validation, transparent MCP stdio proxy, and per-agent budget/loop caps. |
 | **ASI03** | Identity & Privilege Abuse | **Enforced in Code** | Constant-time HMAC-SHA256 identity (`timingSafeEqual`), TTL key rotation, `structuredClone` isolation, downward-only RBAC, rank-checked grants & overrides. |
-| **ASI04** | Agentic Supply Chain Vulnerabilities | **Partial** | Zero third-party runtime deps eliminates transitive npm risk; transparent MCP proxy gates untrusted third-party MCP servers; versioned extension rollback. (Does not perform SBOM attestation.) |
+| **ASI04** | Agentic Supply Chain Vulnerabilities | **Partial** | Zero third-party runtime deps eliminates transitive npm risk; transparent MCP proxy pins canonical SHA-256 `tools/list` hashes (`--lockfile`), detects invisible-Unicode poisoning, and quarantines mid-session rug-pulls; versioned extension rollback. (Does not perform SBOM attestation.) |
 | **ASI05** | Unexpected Code Execution (RCE) | **Partial (See Non-Goals)** | `code_execute` & local CLI avoid shell interpolation (`execFileSync`) and scrub secrets via `buildScrubbedEnv()`, **but require OS/container sandboxing for untrusted code.** |
 | **ASI06** | Memory & Context Poisoning | **Out of Scope (App Layer)** | Vector/memory validation lives in your app; BULKHEAD still bounds downstream tool execution even if memory is tainted. |
 | **ASI07** | Insecure Inter-Agent Communication | **Enforced in Code** | `Orchestrator.sendMessage()` enforces `verifyMutual()` cryptographic verification on both sender and recipient before delivery. |

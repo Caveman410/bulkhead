@@ -11,7 +11,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { McpProxyMode, McpProxyPolicyConfig } from '../core/mcp_proxy.js';
-import { spawnMcpStdioProxy } from '../core/mcp_proxy.js';
+import { parseMcpToolLockfile, spawnMcpStdioProxy } from '../core/mcp_proxy.js';
 
 function loadEnvFile(filePath: string): void {
   const abs = resolve(filePath);
@@ -47,13 +47,15 @@ function printUsage(): void {
   process.stderr.write(
     [
       'Usage:',
-      '  bulkhead-mcp-proxy --policy <policy.json> [--env-file <.env>] [--mode enforce|audit] [--emit-policy <out.json>] -- <mcp-server-cmd> [args...]',
+      '  bulkhead-mcp-proxy --policy <policy.json> [--env-file <.env>] [--mode enforce|audit] [--emit-policy <out.json>] [--lockfile <tools.lock.json>] [--emit-lockfile <tools.lock.json>] -- <mcp-server-cmd> [args...]',
       '',
       'Flags:',
       '  --policy, -p <file>     Path to MCP proxy policy JSON',
       '  --env-file <file>       Load BULKHEAD_SECRET and other vars from a .env file (avoids secrets in IDE JSON)',
       '  --mode enforce|audit    "enforce" (default) blocks violations; "audit" logs audit_would_block without blocking',
       '  --emit-policy <file>    Write a discovered starter policy JSON on exit based on observed tool calls',
+      '  --lockfile <file>       Verify tools/list & tools/call against pinned SHA-256 definitions (fail-closed)',
+      '  --emit-lockfile <file>  Write verified SHA-256 tool lockfile JSON on exit for future enforcement',
       '',
       'Required environment (or via --env-file):',
       '  BULKHEAD_SECRET   HMAC-SHA256 signing secret (min 32 characters)',
@@ -92,6 +94,8 @@ function main(): void {
   let policyPath = '';
   let envFilePath = '';
   let emitPolicyPath = '';
+  let lockfilePath = '';
+  let emitLockfilePath = '';
   let modeOverride: McpProxyMode | undefined;
 
   for (let i = 0; i < proxyArgs.length; i++) {
@@ -102,6 +106,10 @@ function main(): void {
       envFilePath = proxyArgs[++i];
     } else if (flag === '--emit-policy' && proxyArgs[i + 1]) {
       emitPolicyPath = proxyArgs[++i];
+    } else if (flag === '--lockfile' && proxyArgs[i + 1]) {
+      lockfilePath = proxyArgs[++i];
+    } else if (flag === '--emit-lockfile' && proxyArgs[i + 1]) {
+      emitLockfilePath = proxyArgs[++i];
     } else if (flag === '--mode' && proxyArgs[i + 1]) {
       const m = proxyArgs[++i];
       if (m !== 'enforce' && m !== 'audit') {
@@ -123,6 +131,20 @@ function main(): void {
   }
 
   const policy = JSON.parse(readFileSync(resolve(policyPath), 'utf8')) as McpProxyPolicyConfig;
+  if (lockfilePath) {
+    const absLock = resolve(lockfilePath);
+    if (!existsSync(absLock)) {
+      process.stderr.write(`[BULKHEAD] --lockfile not found: ${absLock}\n`);
+      process.exit(1);
+    }
+    const lockfile = parseMcpToolLockfile(readFileSync(absLock, 'utf8'));
+    policy.toolPinning = {
+      ...policy.toolPinning,
+      pinnedTools: lockfile.tools,
+      quarantineNewTools: policy.toolPinning?.quarantineNewTools ?? true,
+    };
+  }
+
   const [command, ...args] = cmdArgs;
 
   const proxy = spawnMcpStdioProxy({
@@ -138,32 +160,45 @@ function main(): void {
   });
 
   let emitted = false;
-  const flushPolicy = (): void => {
-    if (emitted || !emitPolicyPath) return;
+  const flushArtifacts = (): void => {
+    if (emitted) return;
     emitted = true;
-    try {
-      const discovered = proxy.engine.buildDiscoveredPolicy();
-      writeFileSync(resolve(emitPolicyPath), JSON.stringify(discovered, null, 2) + '\n', 'utf8');
-      process.stderr.write(
-        `[BULKHEAD] Wrote discovered policy (${proxy.engine.getObservedTools().length} tools observed) to ${resolve(emitPolicyPath)}\n`
-      );
-    } catch (err) {
-      process.stderr.write(`[BULKHEAD] Failed to emit policy: ${err instanceof Error ? err.message : String(err)}\n`);
+    if (emitPolicyPath) {
+      try {
+        const discovered = proxy.engine.buildDiscoveredPolicy();
+        writeFileSync(resolve(emitPolicyPath), JSON.stringify(discovered, null, 2) + '\n', 'utf8');
+        process.stderr.write(
+          `[BULKHEAD] Wrote discovered policy (${proxy.engine.getObservedTools().length} tools observed) to ${resolve(emitPolicyPath)}\n`
+        );
+      } catch (err) {
+        process.stderr.write(`[BULKHEAD] Failed to emit policy: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    }
+    if (emitLockfilePath) {
+      try {
+        const lockfile = proxy.engine.buildToolLockfile();
+        writeFileSync(resolve(emitLockfilePath), JSON.stringify(lockfile, null, 2) + '\n', 'utf8');
+        process.stderr.write(
+          `[BULKHEAD] Wrote SHA-256 tool lockfile (${Object.keys(lockfile.tools).length} pinned tools) to ${resolve(emitLockfilePath)}\n`
+        );
+      } catch (err) {
+        process.stderr.write(`[BULKHEAD] Failed to emit lockfile: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
     }
   };
 
   proxy.child.on('exit', code => {
-    flushPolicy();
+    flushArtifacts();
     process.exit(code ?? 0);
   });
 
   process.on('SIGINT', () => {
-    flushPolicy();
+    flushArtifacts();
     proxy.stop();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
-    flushPolicy();
+    flushArtifacts();
     proxy.stop();
     process.exit(0);
   });

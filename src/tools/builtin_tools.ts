@@ -5,7 +5,7 @@
  * pluggable database adapters (failing closed if no DB driver is configured).
  */
 
-import { randomUUID } from 'crypto';
+import { randomUUID } from 'node:crypto';
 import type { ToolDefinition, ToolContext } from './tool_registry.js';
 
 // ─── Secret Scrubber for Subprocesses ─────────────────────────────────────────

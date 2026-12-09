@@ -18,7 +18,7 @@ import { verifyAgent } from './agent_identity.js';
 import type { PermissionScope } from './agent_roles.js';
 import { hasPermission } from './agent_roles.js';
 import type { PolicyDecision } from './agent_manifest.js';
-import { enforcePolicy, executeApproved } from './agent_manifest.js';
+import { enforcePolicy, evaluatePolicyDryRun, executeApproved } from './agent_manifest.js';
 import { canonicalizeArgs, recordAndCheckBudget } from './budget_guard.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -30,7 +30,11 @@ export type GuardBlockCode =
   | 'BUDGET_EXCEEDED'
   | 'APPROVAL_REQUIRED'
   | 'APPROVAL_DENIED'
-  | 'APPROVAL_REJECTED';
+  | 'APPROVAL_REJECTED'
+  | 'TOOL_POISONING_DETECTED'
+  | 'TOOL_DRIFT_DETECTED'
+  | 'TOOL_QUARANTINED'
+  | 'TOOLS_LIST_CHANGED';
 
 export class BulkheadBlockedError extends Error {
   readonly code: GuardBlockCode;
@@ -119,19 +123,36 @@ export interface McpToolResponse {
 }
 
 /**
- * Structural shape matching Vercel AI SDK `tool({ description, parameters, execute })`
- * definitions (compatible with `ai` v3/v4/v5 without adding any runtime dependency).
+ * Structural shape matching Vercel AI SDK tool definitions across v3/v4 (`parameters`)
+ * and v5/v6/v7 (`inputSchema`, `title`, `strict`, `needsApproval`, `toolApproval`),
+ * without adding any runtime dependency.
  */
 export interface AiSdkToolLike<TInput = any, TResult = any> {
+  title?: string;
   description?: string;
-  parameters?: unknown;
   inputSchema?: unknown;
+  parameters?: unknown;
+  strict?: boolean;
+  needsApproval?: boolean | ((input: TInput, options?: unknown) => boolean | Promise<boolean>);
+  toolApproval?: unknown;
   execute?: (input: TInput, options?: unknown) => Promise<TResult> | TResult;
   [key: string]: unknown;
 }
 
+export interface WrapAiSdkToolsOptions {
+  /**
+   * Opt-in AI SDK v6/v7 bridge: when true, sets `needsApproval: true` on tools
+   * whose manifest policy requires approval (without overwriting a caller-provided
+   * `needsApproval` property). Default `false` so BULKHEAD's mid-flight
+   * `onApprovalRequired` pause inside `execute()` continues uninterrupted.
+   */
+  syncNeedsApproval?: boolean;
+}
+
 export interface AgentGuard {
   readonly agent: AgentId;
+  /** Side-effect-free check returning whether `operation` requires human/chain approval under manifest policy. */
+  needsApproval(operation: string): boolean;
   /** Wrap any sync or async function with BULKHEAD identity, RBAC, and policy gates. */
   wrap<TArgs extends unknown[], TResult>(
     operation: string,
@@ -150,12 +171,13 @@ export interface AgentGuard {
   };
 
   /**
-   * Wrap a map of Vercel AI SDK tool objects (`{ description, parameters, execute }`),
+   * Wrap a map of Vercel AI SDK tool objects (`{ description, inputSchema | parameters, execute }`),
    * preserving schemas & metadata while gating every `execute` callback through BULKHEAD.
    */
   wrapAiSdkTools<TMap extends Record<string, AiSdkToolLike>>(
     tools: TMap,
-    optionsByTool?: Partial<Record<keyof TMap, WrapOperationOptions>>
+    optionsByTool?: Partial<Record<keyof TMap, WrapOperationOptions>>,
+    adapterOptions?: WrapAiSdkToolsOptions
   ): TMap;
 
   /**
@@ -444,13 +466,25 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
     return wrapped;
   }
 
+  function needsApproval(operation: string): boolean {
+    const decision = evaluatePolicyDryRun(agent, operation);
+    return Boolean(!decision.allowed && decision.requiresApproval);
+  }
+
   function wrapAiSdkTools<TMap extends Record<string, AiSdkToolLike>>(
     tools: TMap,
-    optionsByTool: Partial<Record<keyof TMap, WrapOperationOptions>> = {}
+    optionsByTool: Partial<Record<keyof TMap, WrapOperationOptions>> = {},
+    adapterOptions: WrapAiSdkToolsOptions = {}
   ): TMap {
     const wrapped = {} as TMap;
     for (const key of Object.keys(tools) as Array<keyof TMap>) {
       const def = tools[key];
+      const syncFlag =
+        Boolean(adapterOptions.syncNeedsApproval) &&
+        def &&
+        def.needsApproval === undefined &&
+        needsApproval(String(key));
+
       if (def && typeof def.execute === 'function') {
         const originalExecute = def.execute.bind(def);
         const toolOpts = optionsByTool[key];
@@ -464,7 +498,13 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
         );
         wrapped[key] = {
           ...def,
+          ...(syncFlag ? { needsApproval: true } : {}),
           execute: guardedExecute,
+        };
+      } else if (def && syncFlag) {
+        wrapped[key] = {
+          ...def,
+          needsApproval: true,
         };
       } else {
         wrapped[key] = def;
@@ -503,6 +543,7 @@ export function createAgentGuard(options: AgentGuardOptions): AgentGuard {
 
   return {
     agent,
+    needsApproval,
     wrap,
     wrapToolMap,
     wrapAiSdkTools,

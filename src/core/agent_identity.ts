@@ -11,7 +11,7 @@
  *  - Strict agent ID validation and lifecycle state transitions
  */
 
-import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

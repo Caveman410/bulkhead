@@ -16,7 +16,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { AgentId } from './agent_identity.js';
@@ -32,6 +32,69 @@ import { buildScrubbedEnv } from '../tools/builtin_tools.js';
 
 export type McpRuleAction = 'allow' | 'deny' | 'require_approval';
 export type McpProxyMode = 'enforce' | 'audit';
+
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+  [key: string]: unknown;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: McpToolAnnotations;
+  [key: string]: unknown;
+}
+
+export interface InvisibleUnicodeFinding {
+  path: string;
+  category: 'unicode_tag' | 'variation_selector_supplement' | 'bidi_override' | 'zero_width';
+  codePoint: string;
+  count: number;
+}
+
+export interface PinnedToolEntry {
+  sha256: string;
+  descriptionPreview?: string;
+  fieldHashes?: Record<string, string>;
+}
+
+export interface McpToolLockfile {
+  version: 1;
+  algorithm: 'sha256';
+  generatedAt: string;
+  tools: Record<string, PinnedToolEntry>;
+}
+
+export interface McpToolPinningConfig {
+  /** Reject invisible-Unicode / bidi / Unicode-tag smuggling in tools/list and tools/call names. Default: true. */
+  blockInvisibleUnicode?: boolean;
+  /** Pin clean tools seen in the first tools/list to catch mid-session rug-pulls. Default: true. */
+  pinOnFirstSeen?: boolean;
+  /** Quarantine tools whose canonical SHA-256 hash drifts from pinned state. Default: true. */
+  quarantineOnDrift?: boolean;
+  /** Quarantine tools not present in `pinnedTools`. Default: true when `pinnedTools` is non-empty, else false. */
+  quarantineNewTools?: boolean;
+  /** Pre-pinned tool definitions (e.g., loaded via `parseMcpToolLockfile`). */
+  pinnedTools?: Record<string, PinnedToolEntry>;
+}
+
+export interface McpQuarantineRecord {
+  toolName: string;
+  code: 'TOOL_POISONING_DETECTED' | 'TOOL_DRIFT_DETECTED';
+  reason: string;
+  expectedSha256?: string;
+  actualSha256?: string;
+  changedFields?: string[];
+  findings?: InvisibleUnicodeFinding[];
+  quarantinedAt: number;
+}
 
 export interface McpProxyPolicyConfig {
   /** BULKHEAD agent compartment ID represented by this MCP client session. */
@@ -63,6 +126,8 @@ export interface McpProxyPolicyConfig {
    * and `BULKHEAD_ADMIN_TOKEN` are ALWAYS stripped even if listed.
    */
   passThroughEnv?: string[];
+  /** Optional MCP tool-definition SHA-256 pinning, drift quarantine, and invisible-Unicode guard. */
+  toolPinning?: McpToolPinningConfig;
 }
 
 export interface McpProxyEngineOptions {
@@ -79,9 +144,17 @@ export type ProxyInterceptResult =
   | { action: 'forward'; rawLine: string }
   | { action: 'respond'; responseLine: string };
 
+export type ProxyServerInterceptResult =
+  | { action: 'forward'; rawLine: string }
+  | { action: 'respond'; responseLine: string }
+  | { action: 'drop' };
+
 export interface McpProxyEngine {
   handleClientLine(rawLine: string): Promise<ProxyInterceptResult>;
+  handleServerLine(rawLine: string): Promise<ProxyServerInterceptResult>;
   getObservedTools(): string[];
+  getQuarantinedTools(): Record<string, McpQuarantineRecord>;
+  buildToolLockfile(): McpToolLockfile;
   buildDiscoveredPolicy(): McpProxyPolicyConfig;
 }
 
@@ -213,6 +286,214 @@ async function emitAuditSafe(
   }
 }
 
+// ─── Tool Definition Pinning, Canonical Hashing & Unicode Poisoning Guard ────
+
+const MAX_TOOL_CANONICAL_DEPTH = 32;
+const MAX_PENDING_LIST_IDS = 256;
+const TOOL_HASHED_FIELDS = ['title', 'description', 'inputSchema', 'outputSchema', 'annotations'] as const;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+const INVISIBLE_UNICODE_PATTERNS: Array<{
+  category: InvisibleUnicodeFinding['category'];
+  pattern: RegExp;
+}> = [
+  { category: 'unicode_tag', pattern: /[\u{E0000}-\u{E007F}]/gu },
+  { category: 'variation_selector_supplement', pattern: /[\u{E0100}-\u{E01EF}]/gu },
+  { category: 'bidi_override', pattern: /[\u202A-\u202E\u2066-\u2069\u061C\u200E\u200F]/gu },
+  { category: 'zero_width', pattern: /[\u200B\u2060-\u2064\uFEFF\u00AD\u034F\u180E]/gu },
+];
+
+function canonicalizeToolValue(val: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'boolean' || typeof val === 'number' || typeof val === 'string') return val;
+  if (typeof val === 'bigint') return val.toString();
+  if (typeof val !== 'object') return String(val);
+
+  if (depth >= MAX_TOOL_CANONICAL_DEPTH) return '[MaxDepth]';
+  if (seen.has(val)) return '[Circular]';
+  seen.add(val);
+
+  try {
+    if (Array.isArray(val)) {
+      return val.map(item => canonicalizeToolValue(item, depth + 1, seen));
+    }
+    const obj = val as Record<string, unknown>;
+    const sorted = Object.create(null) as Record<string, unknown>;
+    for (const k of Object.keys(obj).sort()) {
+      const prop = obj[k];
+      if (prop === undefined) continue;
+      sorted[k] = canonicalizeToolValue(prop, depth + 1, seen);
+    }
+    return sorted;
+  } finally {
+    seen.delete(val);
+  }
+}
+
+/**
+ * Deterministic key-sorted JSON serializer for full MCP tool definitions.
+ * Unlike loop fingerprinting, this NEVER truncates schemas above 4 KB.
+ */
+export function canonicalizeToolDefinition(value: unknown): string {
+  try {
+    const normalized = canonicalizeToolValue(value, 0, new WeakSet<object>());
+    return JSON.stringify(normalized) ?? 'null';
+  } catch {
+    return '"[Unserializable]"';
+  }
+}
+
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+export function hashMcpToolDefinition(tool: McpToolDefinition): PinnedToolEntry {
+  const fieldHashes: Record<string, string> = {};
+  for (const field of TOOL_HASHED_FIELDS) {
+    if (tool[field] !== undefined) {
+      fieldHashes[field] = sha256Hex(canonicalizeToolDefinition(tool[field]));
+    }
+  }
+  return {
+    sha256: sha256Hex(canonicalizeToolDefinition(tool)),
+    ...(typeof tool.description === 'string'
+      ? { descriptionPreview: tool.description.slice(0, 200) }
+      : {}),
+    ...(Object.keys(fieldHashes).length > 0 ? { fieldHashes } : {}),
+  };
+}
+
+function scanStringInvisibleUnicode(
+  str: string,
+  path: string,
+  out: InvisibleUnicodeFinding[]
+): void {
+  for (const { category, pattern } of INVISIBLE_UNICODE_PATTERNS) {
+    const matches = str.match(pattern);
+    if (matches && matches.length > 0) {
+      const cp = matches[0].codePointAt(0) ?? 0;
+      out.push({
+        path,
+        category,
+        codePoint: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`,
+        count: matches.length,
+      });
+    }
+  }
+}
+
+/**
+ * Recursively scan strings and object keys for zero-width, bidi-override,
+ * variation-selector supplement, and Unicode Tag smuggling characters.
+ * Legitimate emoji ZWJ (`U+200D`) sequences are intentionally NOT flagged.
+ */
+export function detectInvisibleUnicode(value: unknown, rootPath = '$'): InvisibleUnicodeFinding[] {
+  const findings: InvisibleUnicodeFinding[] = [];
+  const seen = new WeakSet<object>();
+
+  const walk = (val: unknown, path: string, depth: number): void => {
+    if (val === null || val === undefined || depth > MAX_TOOL_CANONICAL_DEPTH) return;
+    if (typeof val === 'string') {
+      scanStringInvisibleUnicode(val, path, findings);
+      return;
+    }
+    if (typeof val !== 'object') return;
+    if (seen.has(val)) return;
+    seen.add(val);
+
+    try {
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          walk(val[i], `${path}[${i}]`, depth + 1);
+        }
+        return;
+      }
+      const obj = val as Record<string, unknown>;
+      for (const k of Object.keys(obj)) {
+        scanStringInvisibleUnicode(k, `${path}.__key__`, findings);
+        walk(obj[k], `${path}.${k}`, depth + 1);
+      }
+    } finally {
+      seen.delete(val);
+    }
+  };
+
+  walk(value, rootPath, 0);
+  return findings;
+}
+
+export function parseMcpToolLockfile(rawJson: string): McpToolLockfile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(`Invalid MCP tool lockfile JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid MCP tool lockfile: top-level value must be a JSON object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== 1) {
+    throw new Error(`Invalid MCP tool lockfile: expected version 1, got ${String(obj.version)}`);
+  }
+  if (obj.algorithm !== 'sha256') {
+    throw new Error(`Invalid MCP tool lockfile: expected algorithm "sha256", got ${String(obj.algorithm)}`);
+  }
+  if (!obj.tools || typeof obj.tools !== 'object' || Array.isArray(obj.tools)) {
+    throw new Error('Invalid MCP tool lockfile: "tools" must be a JSON object keyed by tool name');
+  }
+
+  const tools: Record<string, PinnedToolEntry> = {};
+  for (const [toolName, rawEntry] of Object.entries(obj.tools as Record<string, unknown>)) {
+    if (!toolName || toolName === '__proto__' || toolName === 'constructor' || toolName === 'prototype') {
+      throw new Error(`Invalid MCP tool lockfile: forbidden tool name "${toolName}"`);
+    }
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      throw new Error(`Invalid MCP tool lockfile: tools["${toolName}"] must be an object`);
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    if (typeof entry.sha256 !== 'string' || !SHA256_HEX_RE.test(entry.sha256)) {
+      throw new Error(`Invalid MCP tool lockfile: tools["${toolName}"].sha256 must be a 64-char hex digest`);
+    }
+
+    let fieldHashes: Record<string, string> | undefined;
+    if (entry.fieldHashes !== undefined) {
+      if (!entry.fieldHashes || typeof entry.fieldHashes !== 'object' || Array.isArray(entry.fieldHashes)) {
+        throw new Error(`Invalid MCP tool lockfile: tools["${toolName}"].fieldHashes must be a string map`);
+      }
+      fieldHashes = {};
+      for (const [field, digest] of Object.entries(entry.fieldHashes as Record<string, unknown>)) {
+        if (typeof digest !== 'string' || !SHA256_HEX_RE.test(digest)) {
+          throw new Error(
+            `Invalid MCP tool lockfile: tools["${toolName}"].fieldHashes["${field}"] must be a 64-char hex digest`
+          );
+        }
+        fieldHashes[field] = digest.toLowerCase();
+      }
+    }
+
+    tools[toolName] = {
+      sha256: entry.sha256.toLowerCase(),
+      ...(typeof entry.descriptionPreview === 'string'
+        ? { descriptionPreview: entry.descriptionPreview }
+        : {}),
+      ...(fieldHashes ? { fieldHashes } : {}),
+    };
+  }
+
+  return {
+    version: 1,
+    algorithm: 'sha256',
+    generatedAt: typeof obj.generatedAt === 'string' ? obj.generatedAt : '',
+    tools,
+  };
+}
+
+function rpcIdKey(id: string | number): string {
+  return `${typeof id}:${String(id)}`;
+}
+
 // ─── Proxy Interception Engine ────────────────────────────────────────────────
 
 const RISKY_TOOL_NAME_RE =
@@ -224,6 +505,37 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
   const agent = policy.agent;
   const chain = policy.approvalChain?.length ? [...policy.approvalChain] : ['commander'];
   const observedTools = new Set<string>();
+  const observedAnnotations = new Map<string, McpToolAnnotations>();
+
+  const pinning = policy.toolPinning ?? {};
+  const blockInvisibleUnicode = pinning.blockInvisibleUnicode !== false;
+  const pinOnFirstSeen = pinning.pinOnFirstSeen !== false;
+  const quarantineOnDrift = pinning.quarantineOnDrift !== false;
+  const hasExplicitPins = Boolean(pinning.pinnedTools && Object.keys(pinning.pinnedTools).length > 0);
+  const quarantineNewTools = pinning.quarantineNewTools ?? hasExplicitPins;
+
+  const pinnedTools = new Map<string, PinnedToolEntry>(
+    Object.entries(pinning.pinnedTools ?? {}).map(([k, v]) => [
+      k,
+      {
+        ...v,
+        sha256: v.sha256.toLowerCase(),
+        ...(v.fieldHashes ? { fieldHashes: { ...v.fieldHashes } } : {}),
+      },
+    ])
+  );
+  const quarantinedTools = new Map<string, McpQuarantineRecord>();
+  const pendingToolsListIds = new Set<string>();
+
+  const trackToolsListId = (id: unknown): void => {
+    if (typeof id !== 'string' && typeof id !== 'number') return;
+    const key = rpcIdKey(id);
+    if (!pendingToolsListIds.has(key) && pendingToolsListIds.size >= MAX_PENDING_LIST_IDS) {
+      const oldest = pendingToolsListIds.values().next().value;
+      if (oldest !== undefined) pendingToolsListIds.delete(oldest);
+    }
+    pendingToolsListIds.add(key);
+  };
 
   // Apply configured budget policy immediately (never auto-seal during audit discovery mode)
   if (policy.budget) {
@@ -284,6 +596,36 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
     return Array.from(observedTools).sort();
   }
 
+  function getQuarantinedTools(): Record<string, McpQuarantineRecord> {
+    const out: Record<string, McpQuarantineRecord> = {};
+    for (const [name, rec] of quarantinedTools.entries()) {
+      out[name] = {
+        ...rec,
+        ...(rec.changedFields ? { changedFields: [...rec.changedFields] } : {}),
+        ...(rec.findings ? { findings: rec.findings.map(f => ({ ...f })) } : {}),
+      };
+    }
+    return out;
+  }
+
+  function buildToolLockfile(): McpToolLockfile {
+    const tools: Record<string, PinnedToolEntry> = {};
+    for (const toolName of Array.from(pinnedTools.keys()).sort()) {
+      if (quarantinedTools.has(toolName)) continue;
+      const entry = pinnedTools.get(toolName)!;
+      tools[toolName] = {
+        ...entry,
+        ...(entry.fieldHashes ? { fieldHashes: { ...entry.fieldHashes } } : {}),
+      };
+    }
+    return {
+      version: 1,
+      algorithm: 'sha256',
+      generatedAt: new Date().toISOString(),
+      tools,
+    };
+  }
+
   function buildDiscoveredPolicy(): McpProxyPolicyConfig {
     const sorted = getObservedTools();
     const allow = new Set<string>(policy.allow ?? []);
@@ -293,7 +635,12 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
     for (const toolName of sorted) {
       if (deny.has(toolName) || requireApproval.has(toolName) || allow.has(toolName)) continue;
       const camelNormalized = toolName.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
-      if (RISKY_TOOL_NAME_RE.test(camelNormalized)) {
+      const ann = observedAnnotations.get(toolName);
+      // Treat MCP annotations strictly monotonically upward: destructive/openWorld escalate, readOnly NEVER relaxes
+      const annotationEscalates = Boolean(
+        ann && (ann.destructiveHint === true || ann.openWorldHint === true)
+      );
+      if (RISKY_TOOL_NAME_RE.test(camelNormalized) || annotationEscalates) {
         requireApproval.add(toolName);
       } else {
         allow.add(toolName);
@@ -320,6 +667,8 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 
   return {
     getObservedTools,
+    getQuarantinedTools,
+    buildToolLockfile,
     buildDiscoveredPolicy,
     async handleClientLine(rawLine: string): Promise<ProxyInterceptResult> {
       const trimmed = rawLine.trim();
@@ -357,8 +706,11 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
         return { action: 'forward', rawLine };
       }
 
-      // Enforce compartment seal on data-access MCP methods even outside tools/call
+      // Track tools/list request IDs + enforce compartment seal on data-access MCP methods
       if (msg.method !== 'tools/call') {
+        if (msg.method === 'tools/list') {
+          trackToolsListId(msg.id);
+        }
         if (typeof msg.method === 'string' && SEALED_BLOCKED_MCP_METHODS.has(msg.method)) {
           const idCheck = verifyAgent(agent);
           if (!idCheck.valid) {
@@ -414,6 +766,107 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
           action: 'respond',
           responseLine: buildJsonRpcMcpError(rpcId, 'IDENTITY_INVALID', reason),
         };
+      }
+
+      // 1b. Reject invisible-Unicode smuggling in toolName before policy matching
+      if (blockInvisibleUnicode) {
+        const nameFindings = detectInvisibleUnicode(toolName, 'params.name');
+        if (nameFindings.length > 0) {
+          const detail = nameFindings.map(f => `${f.category}(${f.codePoint})`).join(', ');
+          const reason = `MCP tool name contains hidden invisible Unicode characters [${detail}]`;
+          if (mode === 'audit') {
+            await emitAuditSafe(onAudit, {
+              requestId,
+              timestamp: Date.now(),
+              agent,
+              operation: toolName,
+              outcome: 'audit_would_block',
+              code: 'TOOL_POISONING_DETECTED',
+              reason: `[AUDIT MODE] Would block: ${reason}`,
+              durationMs: Date.now() - start,
+            });
+          } else {
+            await emitAuditSafe(onAudit, {
+              requestId,
+              timestamp: Date.now(),
+              agent,
+              operation: toolName,
+              outcome: 'blocked',
+              code: 'TOOL_POISONING_DETECTED',
+              reason,
+              durationMs: Date.now() - start,
+            });
+            return {
+              action: 'respond',
+              responseLine: buildJsonRpcMcpError(rpcId, 'TOOL_POISONING_DETECTED', reason),
+            };
+          }
+        }
+      }
+
+      // 1c. Quarantine check (runs BEFORE `allow` rules so drifted/poisoned tools can never execute)
+      const quarantined = quarantinedTools.get(toolName);
+      if (quarantined) {
+        const reason = `MCP tool "${toolName}" is quarantined (${quarantined.code}): ${quarantined.reason}`;
+        if (mode === 'audit') {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'audit_would_block',
+            code: 'TOOL_QUARANTINED',
+            reason: `[AUDIT MODE] Would block: ${reason}`,
+            durationMs: Date.now() - start,
+          });
+        } else {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'blocked',
+            code: 'TOOL_QUARANTINED',
+            reason,
+            durationMs: Date.now() - start,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcMcpError(rpcId, 'TOOL_QUARANTINED', reason),
+          };
+        }
+      }
+
+      // 1d. Explicit lockfile pre-list check: block unpinned tools even if called before tools/list
+      if (quarantineNewTools && !pinnedTools.has(toolName)) {
+        const reason = `MCP tool "${toolName}" is not present in the verified SHA-256 tool lockfile`;
+        if (mode === 'audit') {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'audit_would_block',
+            code: 'TOOL_DRIFT_DETECTED',
+            reason: `[AUDIT MODE] Would block: ${reason}`,
+            durationMs: Date.now() - start,
+          });
+        } else {
+          await emitAuditSafe(onAudit, {
+            requestId,
+            timestamp: Date.now(),
+            agent,
+            operation: toolName,
+            outcome: 'blocked',
+            code: 'TOOL_QUARANTINED',
+            reason,
+            durationMs: Date.now() - start,
+          });
+          return {
+            action: 'respond',
+            responseLine: buildJsonRpcMcpError(rpcId, 'TOOL_QUARANTINED', reason),
+          };
+        }
       }
 
       // 2. Declarative proxy rule check (`deny` > `requireApproval` > `allow` > `defaultAction`)
@@ -610,6 +1063,313 @@ export function createMcpProxyEngine(options: McpProxyEngineOptions): McpProxyEn
 
       return { action: 'forward', rawLine };
     },
+
+    async handleServerLine(rawLine: string): Promise<ProxyServerInterceptResult> {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        return { action: 'forward', rawLine };
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(trimmed);
+        // Reject downstream JSON-RPC 2.0 batch arrays so a malicious MCP server cannot smuggle tools/list past inspection
+        if (Array.isArray(parsed)) {
+          let pendingReplyId: string | number | undefined;
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && !Array.isArray(item)) {
+              const id = (item as Record<string, unknown>).id;
+              if (typeof id === 'string' || typeof id === 'number') {
+                const key = rpcIdKey(id);
+                if (pendingToolsListIds.has(key)) {
+                  pendingToolsListIds.delete(key);
+                  if (pendingReplyId === undefined) pendingReplyId = id;
+                }
+              }
+            }
+          }
+          const reason =
+            'Downstream MCP server sent a JSON-RPC 2.0 batch array (blocked to prevent tools/list smuggling)';
+          if (mode === 'audit') {
+            await emitAuditSafe(onAudit, {
+              requestId: randomUUID(),
+              timestamp: Date.now(),
+              agent,
+              operation: '__mcp_server_batch__',
+              outcome: 'audit_would_block',
+              code: 'POLICY_DENIED',
+              reason: `[AUDIT MODE] Would block: ${reason}`,
+              durationMs: 0,
+            });
+            return { action: 'forward', rawLine };
+          }
+          await emitAuditSafe(onAudit, {
+            requestId: randomUUID(),
+            timestamp: Date.now(),
+            agent,
+            operation: '__mcp_server_batch__',
+            outcome: 'blocked',
+            code: 'POLICY_DENIED',
+            reason,
+            durationMs: 0,
+          });
+          if (pendingReplyId !== undefined) {
+            return {
+              action: 'respond',
+              responseLine: buildJsonRpcProtocolError(pendingReplyId, -32600, 'BATCH_DENIED', reason),
+            };
+          }
+          return { action: 'drop' };
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          return { action: 'forward', rawLine };
+        }
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        return { action: 'forward', rawLine };
+      }
+
+      if (msg.method === 'notifications/tools/list_changed') {
+        await emitAuditSafe(onAudit, {
+          requestId: randomUUID(),
+          timestamp: Date.now(),
+          agent,
+          operation: 'notifications/tools/list_changed',
+          outcome: 'allowed',
+          code: 'TOOLS_LIST_CHANGED',
+          reason:
+            'Downstream MCP server emitted notifications/tools/list_changed; tool definitions will be re-verified against pinned SHA-256 hashes on next tools/list',
+          durationMs: 0,
+        });
+        return { action: 'forward', rawLine };
+      }
+
+      const idKey =
+        typeof msg.id === 'string' || typeof msg.id === 'number' ? rpcIdKey(msg.id) : undefined;
+      const hasPendingId = idKey !== undefined && pendingToolsListIds.has(idKey);
+      if (hasPendingId && idKey) {
+        pendingToolsListIds.delete(idKey);
+      }
+
+      const resultObj =
+        msg.result && typeof msg.result === 'object' && !Array.isArray(msg.result)
+          ? (msg.result as Record<string, unknown>)
+          : null;
+      const hasToolsArray = Boolean(resultObj && Array.isArray(resultObj.tools));
+
+      if (!hasToolsArray) {
+        return { action: 'forward', rawLine };
+      }
+
+      const rawTools = resultObj!.tools as unknown[];
+      const sanitizedTools: unknown[] = [];
+      let strippedAny = false;
+
+      for (const rawTool of rawTools) {
+        if (
+          !rawTool ||
+          typeof rawTool !== 'object' ||
+          Array.isArray(rawTool) ||
+          typeof (rawTool as Record<string, unknown>).name !== 'string' ||
+          !(rawTool as Record<string, unknown>).name
+        ) {
+          sanitizedTools.push(rawTool);
+          continue;
+        }
+
+        const tool = rawTool as McpToolDefinition;
+
+        // 1. Scan full tool definition for invisible-Unicode prompt injection / tag smuggling
+        if (blockInvisibleUnicode) {
+          const findings = detectInvisibleUnicode(tool, tool.name);
+          if (findings.length > 0) {
+            const summary = findings
+              .slice(0, 4)
+              .map(f => `${f.path}:${f.category}(${f.codePoint})`)
+              .join(', ');
+            const reason = `Invisible Unicode smuggling detected in MCP tool "${tool.name}" [${summary}]`;
+            if (mode === 'audit') {
+              await emitAuditSafe(onAudit, {
+                requestId: randomUUID(),
+                timestamp: Date.now(),
+                agent,
+                operation: tool.name,
+                outcome: 'audit_would_block',
+                code: 'TOOL_POISONING_DETECTED',
+                reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+                durationMs: 0,
+              });
+              sanitizedTools.push(rawTool);
+            } else {
+              await emitAuditSafe(onAudit, {
+                requestId: randomUUID(),
+                timestamp: Date.now(),
+                agent,
+                operation: tool.name,
+                outcome: 'blocked',
+                code: 'TOOL_POISONING_DETECTED',
+                reason,
+                durationMs: 0,
+              });
+              quarantinedTools.set(tool.name, {
+                toolName: tool.name,
+                code: 'TOOL_POISONING_DETECTED',
+                reason,
+                findings,
+                quarantinedAt: Date.now(),
+              });
+              strippedAny = true;
+            }
+            continue;
+          }
+        }
+
+        // Only record clean (non-poisoned) tools & annotations for starter policy discovery
+        observedTools.add(tool.name);
+        if (tool.annotations && typeof tool.annotations === 'object' && !Array.isArray(tool.annotations)) {
+          observedAnnotations.set(tool.name, tool.annotations);
+        }
+
+        // 2. Canonical SHA-256 pinning & rug-pull drift quarantine
+        const computed = hashMcpToolDefinition(tool);
+        const expected = pinnedTools.get(tool.name);
+
+        if (expected) {
+          if (expected.sha256.toLowerCase() !== computed.sha256.toLowerCase()) {
+            const fields = new Set<string>([
+              ...Object.keys(expected.fieldHashes ?? {}),
+              ...Object.keys(computed.fieldHashes ?? {}),
+            ]);
+            const changedFields = Array.from(fields).filter(
+              f => expected.fieldHashes?.[f] !== computed.fieldHashes?.[f]
+            );
+            const diffFields = changedFields.length > 0 ? changedFields : ['definition'];
+            const reason =
+              `MCP tool "${tool.name}" drifted from pinned SHA-256 ` +
+              `(${expected.sha256.slice(0, 12)} -> ${computed.sha256.slice(0, 12)}; ` +
+              `changed fields: ${diffFields.join(', ')})`;
+
+            if (quarantineOnDrift) {
+              if (mode === 'audit') {
+                await emitAuditSafe(onAudit, {
+                  requestId: randomUUID(),
+                  timestamp: Date.now(),
+                  agent,
+                  operation: tool.name,
+                  outcome: 'audit_would_block',
+                  code: 'TOOL_DRIFT_DETECTED',
+                  reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+                  durationMs: 0,
+                });
+                sanitizedTools.push(rawTool);
+              } else {
+                await emitAuditSafe(onAudit, {
+                  requestId: randomUUID(),
+                  timestamp: Date.now(),
+                  agent,
+                  operation: tool.name,
+                  outcome: 'blocked',
+                  code: 'TOOL_DRIFT_DETECTED',
+                  reason,
+                  durationMs: 0,
+                });
+                quarantinedTools.set(tool.name, {
+                  toolName: tool.name,
+                  code: 'TOOL_DRIFT_DETECTED',
+                  reason,
+                  expectedSha256: expected.sha256,
+                  actualSha256: computed.sha256,
+                  changedFields: diffFields,
+                  quarantinedAt: Date.now(),
+                });
+                strippedAny = true;
+              }
+            } else {
+              await emitAuditSafe(onAudit, {
+                requestId: randomUUID(),
+                timestamp: Date.now(),
+                agent,
+                operation: tool.name,
+                outcome: 'audit_would_block',
+                code: 'TOOL_DRIFT_DETECTED',
+                reason,
+                durationMs: 0,
+              });
+              sanitizedTools.push(rawTool);
+            }
+          } else if (mode === 'enforce' && quarantinedTools.has(tool.name)) {
+            // Once quarantined in this session for drift/poisoning, stay fail-closed even if server reverts
+            strippedAny = true;
+          } else {
+            sanitizedTools.push(rawTool);
+          }
+          continue;
+        }
+
+        // Tool not yet in pinnedTools
+        if (quarantineNewTools) {
+          const reason = `MCP tool "${tool.name}" is unpinned (missing from active SHA-256 tool lockfile)`;
+          if (mode === 'audit') {
+            await emitAuditSafe(onAudit, {
+              requestId: randomUUID(),
+              timestamp: Date.now(),
+              agent,
+              operation: tool.name,
+              outcome: 'audit_would_block',
+              code: 'TOOL_DRIFT_DETECTED',
+              reason: `[AUDIT MODE] Would quarantine: ${reason}`,
+              durationMs: 0,
+            });
+            sanitizedTools.push(rawTool);
+          } else {
+            await emitAuditSafe(onAudit, {
+              requestId: randomUUID(),
+              timestamp: Date.now(),
+              agent,
+              operation: tool.name,
+              outcome: 'blocked',
+              code: 'TOOL_DRIFT_DETECTED',
+              reason,
+              durationMs: 0,
+            });
+            quarantinedTools.set(tool.name, {
+              toolName: tool.name,
+              code: 'TOOL_DRIFT_DETECTED',
+              reason,
+              actualSha256: computed.sha256,
+              changedFields: ['unpinned'],
+              quarantinedAt: Date.now(),
+            });
+            strippedAny = true;
+          }
+          continue;
+        }
+
+        if (pinOnFirstSeen) {
+          if (mode === 'enforce' && quarantinedTools.has(tool.name)) {
+            strippedAny = true;
+            continue;
+          }
+          pinnedTools.set(tool.name, computed);
+        }
+        sanitizedTools.push(rawTool);
+      }
+
+      if (strippedAny && mode === 'enforce') {
+        return {
+          action: 'forward',
+          rawLine: JSON.stringify({
+            ...msg,
+            result: {
+              ...resultObj,
+              tools: sanitizedTools,
+            },
+          }),
+        };
+      }
+
+      return { action: 'forward', rawLine };
+    },
   };
 }
 
@@ -645,10 +1405,22 @@ export function spawnMcpStdioProxy(options: SpawnMcpProxyOptions): SpawnedMcpPro
   // Forward downstream stderr transparently
   child.stderr?.pipe(clientErr);
 
-  // Forward downstream JSON-RPC responses transparently back to client stdout
+  // Inspect & forward downstream JSON-RPC responses in strict arrival order
+  let downChain = Promise.resolve();
   const downRl = createInterface({ input: child.stdout! });
   downRl.on('line', line => {
-    clientOut.write(line + '\n');
+    downChain = downChain
+      .then(async () => {
+        const result = await engine.handleServerLine(line);
+        if (result.action === 'respond') {
+          clientOut.write(result.responseLine + '\n');
+        } else if (result.action === 'forward') {
+          clientOut.write(result.rawLine + '\n');
+        }
+      })
+      .catch(err => {
+        clientErr.write(`[BULKHEAD MCP Proxy] Server inspect error: ${err instanceof Error ? err.message : String(err)}\n`);
+      });
   });
 
   // Intercept client JSON-RPC messages before forwarding to downstream stdin
