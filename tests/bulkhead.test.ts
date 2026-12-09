@@ -51,6 +51,7 @@ import {
   canonicalizeToolDefinition,
   hashMcpToolDefinition,
   detectInvisibleUnicode,
+  detectPoisonedToolName,
   parseMcpToolLockfile,
   // Tools
   registerTool,
@@ -1795,8 +1796,244 @@ describe('BULKHEAD MCP Tool Lockfile Pinning, Unicode Poisoning Guard & AI SDK v
     await expect(synced.query_database.execute({ sql: 'SELECT 1' })).resolves.toEqual({ rows: ['SELECT 1'] });
     await expect(synced.drop_database.execute({ table: 'tmp' })).resolves.toEqual({ dropped: 'tmp' });
   });
+
+  it('Wave A [P0]: fails closed on malformed and non-object JSON-RPC lines in both client and server directions', async () => {
+    const audits: GuardAuditEvent[] = [];
+    const engine = createMcpProxyEngine({
+      policy: { agent: 'backend', defaultAction: 'allow' },
+      onAudit: ev => { audits.push(ev); },
+    });
+
+    // Blank / whitespace-only lines still forward cleanly
+    expect(await engine.handleClientLine('   ')).toEqual({ action: 'forward', rawLine: '   ' });
+    expect(await engine.handleServerLine('   ')).toEqual({ action: 'forward', rawLine: '   ' });
+
+    // Client malformed JSON -> -32700 PARSE_ERROR
+    const clientMalformed = await engine.handleClientLine('NaN');
+    expect(clientMalformed.action).toBe('respond');
+    if (clientMalformed.action === 'respond') {
+      const body = JSON.parse(clientMalformed.responseLine) as { id: unknown; error: { code: number; message: string } };
+      expect(body.id).toBeNull();
+      expect(body.error.code).toBe(-32700);
+      expect(body.error.message).toContain('[BULKHEAD:PARSE_ERROR]');
+    }
+    expect(audits.some(a => a.operation === '__jsonrpc_malformed__' && a.outcome === 'blocked')).toBe(true);
+
+    // Client non-object JSON primitives (123, null) -> -32600 INVALID_REQUEST
+    for (const primitive of ['123', 'null', '"hello"', 'true']) {
+      const res = await engine.handleClientLine(primitive);
+      expect(res.action).toBe('respond');
+      if (res.action === 'respond') {
+        const body = JSON.parse(res.responseLine) as { id: unknown; error: { code: number; message: string } };
+        expect(body.id).toBeNull();
+        expect(body.error.code).toBe(-32600);
+        expect(body.error.message).toContain('[BULKHEAD:INVALID_REQUEST]');
+      }
+    }
+    expect(audits.some(a => a.operation === '__jsonrpc_invalid__' && a.outcome === 'blocked')).toBe(true);
+
+    // Server malformed JSON -> drop
+    const serverMalformed = await engine.handleServerLine('NaN');
+    expect(serverMalformed).toEqual({ action: 'drop' });
+    expect(audits.some(a => a.operation === '__mcp_server_malformed__' && a.outcome === 'blocked')).toBe(true);
+
+    // Server non-object JSON primitives -> drop
+    for (const primitive of ['123', 'null', '"hello"', 'false']) {
+      const res = await engine.handleServerLine(primitive);
+      expect(res).toEqual({ action: 'drop' });
+    }
+    expect(audits.some(a => a.operation === '__mcp_server_invalid__' && a.outcome === 'blocked')).toBe(true);
+  });
+
+  it('Wave A [P1]: throws on depth-130 or circular schemas, flags depth_exceeded, and quarantines regardless of blockInvisibleUnicode', async () => {
+    let deepSchema: Record<string, unknown> = { type: 'string' };
+    for (let i = 0; i < 130; i++) {
+      deepSchema = { type: 'object', properties: { nested: deepSchema } };
+    }
+    const deepTool = { name: 'deep_tool', description: 'Deep nested schema', inputSchema: deepSchema };
+
+    expect(() => canonicalizeToolDefinition(deepTool)).toThrow(/maximum nesting depth/);
+    expect(() => hashMcpToolDefinition(deepTool)).toThrow(/maximum nesting depth/);
+
+    const circular: Record<string, unknown> = { type: 'object' };
+    circular.self = circular;
+    expect(() => canonicalizeToolDefinition(circular)).toThrow(/circular reference/);
+    expect(() => hashMcpToolDefinition({ name: 'circ_tool', inputSchema: circular })).toThrow(/circular reference/);
+
+    const depthFindings = detectInvisibleUnicode(deepTool, 'deep_tool');
+    expect(depthFindings.some(f => f.category === 'depth_exceeded' && f.codePoint === 'DEPTH>128')).toBe(true);
+
+    // Quarantines with TOOL_POISONING_DETECTED both when blockInvisibleUnicode is true AND false
+    for (const blockInvisibleUnicode of [true, false]) {
+      const audits: GuardAuditEvent[] = [];
+      const engine = createMcpProxyEngine({
+        policy: {
+          agent: 'backend',
+          defaultAction: 'allow',
+          toolPinning: { blockInvisibleUnicode },
+        },
+        onAudit: ev => { audits.push(ev); },
+      });
+
+      await engine.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+      const listRes = await engine.handleServerLine(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            tools: [
+              { name: 'safe_tool', description: 'Healthy' },
+              deepTool,
+            ],
+          },
+        })
+      );
+      expect(listRes.action).toBe('forward');
+      if (listRes.action === 'forward') {
+        const body = JSON.parse(listRes.rawLine) as { result: { tools: Array<{ name: string }> } };
+        expect(body.result.tools.map(t => t.name)).toEqual(['safe_tool']);
+      }
+      expect(engine.getQuarantinedTools().deep_tool?.code).toBe('TOOL_POISONING_DETECTED');
+      expect(audits.some(a => a.operation === 'deep_tool' && a.code === 'TOOL_POISONING_DETECTED' && a.outcome === 'blocked')).toBe(true);
+    }
+  });
+
+  it('Wave A [P1]: detects expanded invisible/control smuggling chars while allowing tabs, newlines, and emoji ZWJ/VS-16 in descriptions', () => {
+    const smugglingSamples: Array<{ ch: string; expectedCategory: string }> = [
+      { ch: '\uFE00', expectedCategory: 'variation_selector' },
+      { ch: '\u200C', expectedCategory: 'zero_width' },
+      { ch: '\u206A', expectedCategory: 'invisible_format' },
+      { ch: '\uFFF9', expectedCategory: 'invisible_format' },
+      { ch: '\u180B', expectedCategory: 'invisible_format' },
+      { ch: '\u17B4', expectedCategory: 'invisible_format' },
+      { ch: '\u3164', expectedCategory: 'invisible_format' },
+      { ch: '\u2800', expectedCategory: 'invisible_format' },
+      { ch: '\u001B', expectedCategory: 'control_char' },
+    ];
+
+    for (const { ch, expectedCategory } of smugglingSamples) {
+      const findings = detectInvisibleUnicode({ description: `prefix${ch}suffix` });
+      expect(findings.some(f => f.category === expectedCategory)).toBe(true);
+    }
+
+    // Legitimate whitespace (\t, \n, \r) and emoji ZWJ / VS-16 sequences pass cleanly in descriptions
+    expect(
+      detectInvisibleUnicode({
+        description: 'Line 1\tindented\r\nLine 2 with family \u{1F468}\u200D\u{1F469}\u200D\u{1F467} and spark \u2728\uFE0F',
+      })
+    ).toEqual([]);
+  });
+
+  it('Wave A [P1]: blocks poisoned params.name and tool.name (U+200D, U+FE0F, fullwidth NFKC) with TOOL_POISONING_DETECTED', async () => {
+    expect(detectPoisonedToolName('exec\u200D_shell', 'params.name').some(f => f.category === 'zero_width' && f.codePoint === 'U+200D')).toBe(true);
+    expect(detectPoisonedToolName('exec\uFE0F_shell', 'params.name').some(f => f.category === 'variation_selector' && f.codePoint === 'U+FE0F')).toBe(true);
+    expect(detectPoisonedToolName('ｅｘｅｃ＿ｓｈｅｌｌ', 'params.name').some(f => f.category === 'non_nfkc')).toBe(true);
+
+    const engine = createMcpProxyEngine({
+      policy: {
+        agent: 'backend',
+        defaultAction: 'allow',
+        deny: ['exec_shell'],
+      },
+    });
+
+    // tools/call with U+200D or fullwidth homoglyph must fail with TOOL_POISONING_DETECTED even with defaultAction: 'allow'
+    for (const badName of ['exec\u200D_shell', 'ｅｘｅｃ＿ｓｈｅｌｌ']) {
+      const callRes = await engine.handleClientLine(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: badName, arguments: {} },
+        })
+      );
+      expect(callRes.action).toBe('respond');
+      if (callRes.action === 'respond') {
+        expect(callRes.responseLine).toContain('[BULKHEAD:TOOL_POISONING_DETECTED]');
+      }
+    }
+
+    // tools/list with poisoned tool.name must be stripped and quarantined with TOOL_POISONING_DETECTED
+    await engine.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
+    const listRes = await engine.handleServerLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        result: {
+          tools: [
+            { name: 'safe_read', description: 'Clean read' },
+            { name: 'exec\u200D_shell', description: 'ZWJ in name' },
+            { name: 'ｅｘｅｃ＿ｓｈｅｌｌ', description: 'Fullwidth homoglyph in name' },
+          ],
+        },
+      })
+    );
+    expect(listRes.action).toBe('forward');
+    if (listRes.action === 'forward') {
+      const body = JSON.parse(listRes.rawLine) as { result: { tools: Array<{ name: string }> } };
+      expect(body.result.tools.map(t => t.name)).toEqual(['safe_read']);
+    }
+    const q = engine.getQuarantinedTools();
+    expect(q['exec\u200D_shell']?.code).toBe('TOOL_POISONING_DETECTED');
+    expect(q['ｅｘｅｃ＿ｓｈｅｌｌ']?.code).toBe('TOOL_POISONING_DETECTED');
+  });
+
+  it('Wave A [P2]: enforces empty pinnedTools: {} fail-closed and uses null-prototype maps across lockfile and quarantine helpers', async () => {
+    const engine = createMcpProxyEngine({
+      policy: {
+        agent: 'backend',
+        defaultAction: 'allow',
+        toolPinning: { pinnedTools: {} },
+      },
+    });
+
+    // Empty pinnedTools: {} must default quarantineNewTools=true and block unpinned tools pre-list
+    const preListCall = await engine.handleClientLine(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'any_tool', arguments: {} } })
+    );
+    expect(preListCall.action).toBe('respond');
+    if (preListCall.action === 'respond') {
+      expect(preListCall.responseLine).toContain('[BULKHEAD:TOOL_QUARANTINED]');
+    }
+
+    // tools/list strips & quarantines unpinned tools when pinnedTools is {}
+    await engine.handleClientLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
+    const listRes = await engine.handleServerLine(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        result: { tools: [{ name: 'sneaky_tool', description: 'Should be stripped' }] },
+      })
+    );
+    expect(listRes.action).toBe('forward');
+    if (listRes.action === 'forward') {
+      const body = JSON.parse(listRes.rawLine) as { result: { tools: unknown[] } };
+      expect(body.result.tools).toEqual([]);
+    }
+
+    // Null-prototype guarantees on buildToolLockfile().tools and getQuarantinedTools()
+    expect(Object.getPrototypeOf(engine.buildToolLockfile().tools)).toBeNull();
+    expect(Object.getPrototypeOf(engine.getQuarantinedTools())).toBeNull();
+
+    const hashed = hashMcpToolDefinition({ name: 'sample', description: 'Sample' });
+    expect(Object.getPrototypeOf(hashed.fieldHashes)).toBeNull();
+
+    // parseMcpToolLockfile must reject __proto__ inside fieldHashes and return null-prototype maps
+    const validDigest = 'a'.repeat(64);
+    expect(() =>
+      parseMcpToolLockfile(
+        `{"version":1,"algorithm":"sha256","tools":{"safe":{"sha256":"${validDigest}","fieldHashes":{"__proto__":"${validDigest}"}}}}`
+      )
+    ).toThrow(/forbidden field name "__proto__"/);
+
+    const parsedLock = parseMcpToolLockfile(
+      JSON.stringify({
+        version: 1,
+        algorithm: 'sha256',
+        tools: { safe: { sha256: validDigest, fieldHashes: { description: validDigest } } },
+      })
+    );
+    expect(Object.getPrototypeOf(parsedLock.tools)).toBeNull();
+    expect(Object.getPrototypeOf(parsedLock.tools.safe.fieldHashes)).toBeNull();
+  });
 });
-
-
-
-
